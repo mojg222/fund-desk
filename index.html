@@ -199,8 +199,8 @@ const FD = (function () {
   const VAL_SHARE = 0.5; // 가치/안전성 지표에서 밸류에이션이 차지하는 비중
   /* 매력도 가중치 프리셋 (합계 100). 중장기형은 가치/안전성을 크게, 단기형은 추세·수급·모멘텀을 크게 */
   const PROFILES = {
-    short: { label: '단기형', desc: '며칠~몇 주 단위 매매. 추세·수급·모멘텀을 크게 보고 가치/안전성은 낮게 반영합니다.', W: { trend: 30, flow: 30, mom: 25, vol: 10, risk: 5 } },
-    long: { label: '중장기형', desc: '수개월~1년 이상 보유. 밸류에이션과 변동성·낙폭을 합친 가치/안전성을 가장 크게 보고 추세·수급 비중은 낮춥니다.', W: { trend: 25, flow: 15, mom: 10, vol: 5, risk: 45 } },
+    short: { label: '단기형', desc: '며칠~몇 주 단위 매매. 20일선·수급·RSI·MACD 같은 가격 신호 중심으로 계산하고, 밸류에이션·재무·배당은 점수에 넣지 않습니다.', W: { trend: 30, flow: 30, mom: 25, vol: 10, risk: 5 } },
+    long: { label: '중장기형', desc: '수개월~1년 이상 보유. 60일선 추세·60일 상대강도에 더해 가치/안전성 안에서 밸류에이션·재무(성장·수익성·부채·현금흐름)·배당을 함께 봅니다. 손절·익절 폭도 2배로 넓게 잡습니다.', W: { trend: 25, flow: 15, mom: 10, vol: 5, risk: 45 } },
   };
   const DEF_CFG = { maxWeight: 25, stopLoss: 8, takeProfit: 25, minTV: 10 };
   const MIN_IDX = 65; // 60일선·MACD 안정화에 필요한 최소 봉 수
@@ -293,9 +293,77 @@ const FD = (function () {
     return out.slice(0, limit || 8).map((x) => x[1]);
   }
 
+
+  /* ---------- 로직 모드: 'base'(기본·내 설정) | 'short'(단기형) | 'long'(중장기형) ---------- */
+  let MODE = 'base';
+  function setMode(m) { MODE = m === 'short' || m === 'long' ? m : 'base'; }
+  const FIN_NA = /금융|은행|보험|증권|캐피탈|카드|지주/; // 금융업은 부채비율·영업현금흐름이 의미가 달라 제외
+
+  /* 재무 확장 점수(0~100): 매출성장·영업이익성장·영업이익률·부채비율·영업현금흐름/순이익의 평균. fundamental.json의 한 종목 */
+  function finScore(f, sector) {
+    if (!f) return null;
+    const ok = (x) => typeof x === 'number' && isFinite(x), c = [], fin = FIN_NA.test(sector || '');
+    if (ok(f.rg)) c.push(interp(f.rg, [[-20, 10], [0, 40], [10, 65], [25, 90]]));
+    if (ok(f.og)) c.push(interp(f.og, [[-50, 5], [0, 35], [15, 70], [40, 95]]));
+    if (ok(f.om)) c.push(interp(f.om, [[-5, 5], [0, 25], [5, 50], [10, 70], [20, 90]]));
+    if (ok(f.dr) && !fin) c.push(interp(f.dr, [[50, 95], [100, 80], [200, 55], [300, 35], [500, 15]]));
+    if (ok(f.oc) && !fin) c.push(ok(f.ni) && f.ni > 0 ? interp(f.oc / f.ni, [[0, 15], [0.5, 45], [1, 75], [1.5, 90]]) : f.oc > 0 ? 40 : 10);
+    return c.length ? clamp(c.reduce((a, b) => a + b, 0) / c.length) : null;
+  }
+  /* 배당 점수(0~100). 배당수익률은 현재 주가로 계산. 무배당(3년 모두 0)이면 pays:false·score:null */
+  function divInfo(f, px) {
+    if (!f || !Array.isArray(f.dps)) return null;
+    const ok = (x) => typeof x === 'number' && isFinite(x);
+    const d0 = f.dps[0] || 0, d1 = f.dps[1] || 0, d2 = f.dps[2] || 0, y = px > 0 ? (d0 / px) * 100 : 0;
+    if (!(d0 > 0 || d1 > 0 || d2 > 0)) return { pays: false, yld: 0, payout: ok(f.po) ? f.po : null, score: null, dps: f.dps };
+    let sc = d0 > 0 ? interp(y, [[0, 30], [1, 45], [2, 60], [3, 75], [4, 88], [6, 95], [10, 70], [15, 40]]) : 10;
+    if (ok(f.po) && d0 > 0) { if (f.po > 100) sc -= 25; else if (f.po > 70) sc -= 8; else if (f.po < 10) sc -= 5; }
+    if (d0 > 0 && d1 > 0 && d2 > 0) { sc += 8; if (d0 >= d1 && d1 >= d2 && d0 > d2) sc += 7; }
+    if (d1 > 0 && d0 < d1 * 0.8) sc -= d0 === 0 ? 25 : 15;
+    if (d0 > 0 && ok(f.ni) && f.ni <= 0) sc -= 10;
+    return { pays: d0 > 0, yld: y, payout: ok(f.po) ? f.po : null, score: clamp(sc), dps: f.dps };
+  }
+
+  /* ---------- 상대강도(유니버스 내 백분위) ----------
+     ETF를 뺀 전 종목 중 거래대금 minTV(억) 이상인 종목끼리 60일·120일 수익률 순위를 0~100 백분위로 만들고 평균합니다(120일 자료가 없으면 60일만).
+     날짜별로 한 번만 계산해 캐시합니다. 자료가 바뀌면(setData) setUniverse로 다시 지정해야 합니다. */
+  let RSU = null, RSREF = null, LEGACY = false;
+  function setLegacy(b) { LEGACY = !!b; } // true면 52주 신고가 근접도·상대강도를 점수에 반영하지 않음(이전 방식)
+  const RSC = new Map();
+  function setUniverse(stocks) {
+    RSREF = stocks; RSC.clear();
+    RSU = stocks.filter((s) => s.market !== 'ETF' && s.c.length > MIN_IDX);
+    stocks.forEach((s) => { s._sc = null; });
+  }
+  function universeRef() { return RSREF; }
+  function rsMap(date) {
+    let m = RSC.get(date);
+    if (m) return m;
+    m = new Map();
+    const rows = [];
+    for (const s of RSU || []) {
+      const t = idxOf(s, date);
+      if (t == null || t < 60) continue;
+      let tv = 0;
+      for (let k = Math.max(0, t - 19); k <= t; k++) tv += s.c[k] * s.v[k];
+      if (tv / Math.min(20, t + 1) / 1e8 < DEF_CFG.minTV) continue;
+      rows.push({ code: s.code, r60: s.c[t] / s.c[t - 60] - 1, r120: t >= 120 ? s.c[t] / s.c[t - 120] - 1 : null });
+    }
+    const pct = (key) => {
+      const a = rows.filter((x) => x[key] != null).sort((x, y) => x[key] - y[key]), n = a.length, out = new Map();
+      a.forEach((x, i) => out.set(x.code, n > 1 ? (i / (n - 1)) * 100 : 50));
+      return out;
+    };
+    const p60 = pct('r60'), p120 = pct('r120');
+    if (rows.length >= 30) rows.forEach((x) => { const a = p60.get(x.code), b = p120.get(x.code); m.set(x.code, b == null ? a : 0.5 * a + 0.5 * b); });
+    RSC.set(date, m);
+    return m;
+  }
+
   function scoreAt(st, t, W) {
     if (t == null || t < MIN_IDX || t >= st.c.length) return null;
-    const key = t + '|' + wKey(W) + (W.noVal ? '|nv' : st.val ? '|v' + st.val.per + ',' + st.val.pbr + ',' + st.val.roe : '');
+    const legacy = W.legacy != null ? !!W.legacy : LEGACY, mode = W.mode || MODE;
+    const key = t + '|' + wKey(W) + (legacy ? '|lg' : '') + '|' + mode + (W.noVal ? '|nv' : (st.val ? '|v' + st.val.per + ',' + st.val.pbr + ',' + st.val.roe : '') + (st.fund ? '|F' : ''));
     st._sc = st._sc || {};
     if (st._sc[key]) return st._sc[key];
 
@@ -314,7 +382,7 @@ const FD = (function () {
     let streak = 0;
     for (let k = t; k > t - 5; k--) { if (st.f[k] + st.i[k] > 0) streak++; else break; }
 
-    const ret1 = c[t] / c[t - 1] - 1, ret5 = c[t] / c[t - 5] - 1, ret20 = c[t] / c[t - 20] - 1;
+    const ret1 = c[t] / c[t - 1] - 1, ret5 = c[t] / c[t - 5] - 1, ret20 = c[t] / c[t - 20] - 1, ret60 = c[t] / c[t - 60] - 1;
     let m1 = 0, m2 = 0;
     for (let k = t - 19; k <= t; k++) { const r = c[k] / c[k - 1] - 1; m1 += r; m2 += r * r; }
     m1 /= 20;
@@ -325,23 +393,46 @@ const FD = (function () {
     const overext = px / ma20 - 1;
     const vr = v20 > 0 ? v5 / v20 : 1;
 
-    // 1) 추세
+    // 1) 추세: 이동평균 4조건(60%) + 52주 신고가 근접도(40%). 52주 자료가 120봉 미만이면 4조건만 사용
     let trend = 0;
     if (px > ma20) trend += 25;
     if (px > ma60) trend += 25;
     if (ma20 > ma60) trend += 25;
     if (ma60 > ind.ma60[t - 5]) trend += 25;
+    let hi52 = null, near52 = null, near52S = null;
+    if (t >= 119) {
+      hi52 = 0;
+      for (let k = Math.max(0, t - 249); k <= t; k++) if (c[k] > hi52) hi52 = c[k];
+      near52 = px / hi52;
+      near52S = interp(near52, [[0.6, 0], [0.75, 25], [0.88, 55], [0.95, 85], [0.99, 100]]);
+    }
+    const trendMA = trend;
+    if (mode === 'long') {
+      // 중장기형: 60일선 위(30) + 60일선 상승(30) + 52주 신고가 근접도(40). 20일선 조건은 보지 않음
+      const ab = px > ma60 ? 1 : 0, rs60 = ma60 > ind.ma60[t - 5] ? 1 : 0;
+      trend = near52S != null && !legacy ? 30 * ab + 30 * rs60 + 0.4 * near52S : 50 * ab + 50 * rs60;
+    } else if (near52S != null && !legacy) trend = 0.6 * trendMA + 0.4 * near52S;
 
     // 2) 모멘텀
     const rsiS = interp(rsi, [[0, 30], [30, 40], [50, 60], [65, 100], [75, 70], [90, 20], [100, 10]]);
     const macdS = hist > 0 && hist > histPrev ? 100 : hist > 0 ? 70 : hist > histPrev ? 45 : 10;
-    const mom = 0.4 * rsiS + 0.3 * macdS + 0.3 * scale(ret20, -0.1, 0.15);
+    let mom = 0.4 * rsiS + 0.3 * macdS + 0.3 * scale(ret20, -0.1, 0.15);
+    // 상대강도: 전 종목 대비 60·120일 수익률 순위(백분위). 유니버스를 지정하지 않았거나 ETF·유동성 낮은 종목은 기존 식 그대로
+    const rs = !legacy && RSU ? rsMap(st.d[t]).get(st.code) : undefined;
+    const momBase = mom;
+    if (mode === 'long') {
+      // 중장기형: 60일 수익률과 상대강도 중심(RSI·MACD 등 단기 신호는 보지 않음)
+      const b60 = scale(c[t] / c[t - 60] - 1, -0.15, 0.35);
+      mom = rs != null ? 0.6 * rs + 0.4 * b60 : b60;
+    } else if (rs != null) mom = 0.7 * momBase + 0.3 * rs;
 
     // 3) 수급 (외국인+기관, 거래대금 대비)
     const r5 = tv20 > 0 ? flow5 / tv20 : 0, r20 = tv20 > 0 ? flow20 / tv20 : 0;
     const both = f5 > 0 && i5 > 0 ? 100 : f5 > 0 || i5 > 0 ? 50 : 0;
     const noFlow = !!st.noFlow;
-    const flow = noFlow ? 50 : 0.4 * scale(r5, -0.4, 0.8) + 0.35 * scale(r20, -1, 2) + 0.15 * (streak / 5) * 100 + 0.1 * both;
+    const flow = noFlow ? 50 : mode === 'long'
+      ? 0.2 * scale(r5, -0.4, 0.8) + 0.55 * scale(r20, -1, 2) + 0.1 * (streak / 5) * 100 + 0.15 * both
+      : 0.4 * scale(r5, -0.4, 0.8) + 0.35 * scale(r20, -1, 2) + 0.15 * (streak / 5) * 100 + 0.1 * both;
 
     // 4) 거래량
     const vs = scale(vr, 0.7, 1.8);
@@ -349,18 +440,33 @@ const FD = (function () {
 
     // 5) 가치/안전성: 변동성·낙폭·과열(안전성)에 밸류에이션 점수(OpenDART 자동)를 절반씩 결합. 밸류에이션 자료가 없는 종목은 안전성만 사용
     const safe = 0.4 * (100 - scale(vol20, 1, 4)) + 0.3 * scale(dd, -0.25, 0) + 0.3 * (100 - scale(overext, 0.06, 0.2));
-    const val = st.val && !W.noVal ? valScore(st.val) : null;
-    const risk = val == null ? safe : safe * (1 - VAL_SHARE) + val * VAL_SHARE;
+    // 단기형은 밸류에이션을 점수에 넣지 않음. 중장기형은 안전성·밸류에이션·재무 확장·배당(배당주만)을 가중 평균
+    const val = st.val && !W.noVal && mode !== 'short' ? valScore(st.val) : null;
+    let fin = null, div = null, risk;
+    if (mode === 'long') {
+      fin = st.fund && !W.noVal ? finScore(st.fund, st.sector) : null;
+      div = st.fund && !W.noVal ? divInfo(st.fund, px) : null;
+      const it = [[safe, 0.3]];
+      if (val != null) it.push([val, 0.3]);
+      if (fin != null) it.push([fin, 0.25]);
+      if (div && div.score != null) it.push([div.score, 0.15]);
+      const ws = it.reduce((a, x) => a + x[1], 0);
+      risk = it.reduce((a, x) => a + x[0] * x[1], 0) / ws;
+    } else risk = val == null ? safe : safe * (1 - VAL_SHARE) + val * VAL_SHARE;
 
     const parts = { trend, mom, flow, vol, risk, safe };
+    if (near52S != null) parts.near52 = near52S;
+    if (rs != null) parts.rs = rs;
     if (val != null) parts.val = val;
+    if (fin != null) parts.fin = fin;
+    if (div && div.score != null) parts.div = div.score;
     const wf = noFlow ? 0 : W.flow;
     const wsum = W.trend + wf + W.mom + W.vol + W.risk || 1;
     const total = (W.trend * trend + wf * flow + W.mom * mom + W.vol * vol + W.risk * risk) / wsum;
 
     const res = {
-      total, parts, noFlow, val, valIn: st.val || null,
-      metrics: { px, ma20, ma60, rsi, hist, ret1, ret5, ret20, flow5, flow20, foreign5: f5, inst5: i5, vr, vol20, dd, overext, streak, tv20 },
+      total, parts, noFlow, val, fin, div, mode, valIn: st.val || null,
+      metrics: { px, ma20, ma60, ma60up: ma60 > ind.ma60[t - 5], hi52, near52, rs: rs == null ? null : rs, rsi, hist, ret1, ret5, ret20, ret60, flow5, flow20, foreign5: f5, inst5: i5, vr, vol20, dd, overext, streak, tv20 },
     };
     st._sc[key] = res;
     return res;
@@ -370,6 +476,8 @@ const FD = (function () {
     const m = sc.metrics, out = [];
     if (m.px > m.ma20 && m.ma20 > m.ma60) out.push('정배열');
     else if (m.px < m.ma60) out.push('60일선 하회');
+    if (m.near52 != null && m.near52 >= 0.97) out.push('52주 신고가 근접');
+    if (m.rs != null && m.rs >= 85) out.push('상대강도 상위');
     if (sc.noFlow) { /* 수급 데이터 없음 */ }
     else if (m.foreign5 > 0 && m.inst5 > 0) out.push('외인·기관 동반매수');
     else if (m.flow5 < 0 && m.flow20 < 0) out.push('수급 이탈');
@@ -378,13 +486,41 @@ const FD = (function () {
     if (m.rsi > 75) out.push('과열 주의');
     else if (m.rsi >= 50 && m.hist > 0) out.push('모멘텀 양호');
     if (m.vr >= 1.3 && m.ret5 > 0) out.push('거래량 증가');
+    if (sc.mode === 'long') {
+      if (sc.fin != null && sc.fin >= 70) out.unshift('재무 양호');
+      else if (sc.fin != null && sc.fin <= 30) out.unshift('재무 주의');
+      if (sc.div && sc.div.pays && sc.div.yld >= 3 && sc.div.score >= 70) out.unshift('배당 매력');
+    }
     if (sc.val != null && sc.val >= 70) out.unshift('저평가 구간');
     else if (sc.val != null && sc.val <= 30) out.unshift('고평가 구간');
-    return out.slice(0, 3);
+    return out.slice(0, 4);
   }
 
   /* ---------- 전략 신호 ---------- */
+  /* 중장기형 신호: 손절 폭·익절 폭을 2배로 넓히고, 20일선·RSI 같은 단기 신호 대신 60일선 추세와 가치·재무를 봅니다 */
+  function signalLong(sc, o) {
+    const m = sc.metrics, cfg = o.cfg || DEF_CFG, held = !!o.held, p = o.pnlPct, reasons = [], t = sc.total;
+    const stop = cfg.stopLoss * 2, tp = cfg.takeProfit * 2;
+    const down = m.px < m.ma60 && !m.ma60up;
+    let level = 'watch';
+    if (held && p != null && p <= -stop) { level = 'exit'; reasons.push(`평단 대비 ${p.toFixed(1)}%로 중장기 손절 기준(-${stop}%)에 도달했습니다.`); }
+    else if (down && t < 50) { level = 'exit'; reasons.push(`60일선 아래에서 60일선까지 꺾였고 종합 ${t.toFixed(0)}점으로 낮습니다. 추세 전환 여부를 확인하세요.`); }
+    else if (t < 45 || (held && m.rsi > 85) || (held && p != null && p >= tp && sc.val != null && sc.val < 35) || (sc.fin != null && sc.fin < 25 && t < 55)) {
+      level = 'reduce';
+      if (t < 45) reasons.push(`종합 매력도가 ${t.toFixed(0)}점으로 낮습니다.`);
+      if (held && m.rsi > 85) reasons.push(`RSI ${m.rsi.toFixed(0)}로 과열이 심합니다. 분할 익절을 검토하세요.`);
+      if (held && p != null && p >= tp && sc.val != null && sc.val < 35) reasons.push(`수익률 ${p.toFixed(1)}%로 익절 기준(+${tp}%)을 넘었고 밸류에이션이 비싼 구간입니다.`);
+      if (sc.fin != null && sc.fin < 25 && t < 55) reasons.push(`재무 점수가 ${sc.fin.toFixed(0)}점으로 낮습니다(성장·수익성·부채·현금흐름).`);
+    } else if (t >= 65 && m.px > m.ma60 && m.rsi < 80 && (sc.val == null || sc.val >= 40) && (sc.fin == null || sc.fin >= 40)) {
+      level = 'buy';
+      reasons.push(`종합 ${t.toFixed(0)}점, 60일선 위 추세${sc.val != null ? `, 밸류에이션 ${sc.val.toFixed(0)}점` : ''}${sc.fin != null ? `, 재무 ${sc.fin.toFixed(0)}점` : ''}${sc.div && sc.div.pays && sc.div.yld >= 2 ? `, 배당수익률 ${sc.div.yld.toFixed(1)}%` : ''}입니다.`);
+    } else if (t >= 50) { level = 'hold'; reasons.push(`종합 ${t.toFixed(0)}점으로 뚜렷한 매수·매도 신호는 없습니다.`); }
+    else reasons.push(`종합 ${t.toFixed(0)}점으로 추세·가치가 엇갈립니다. 확인 후 대응하세요.`);
+    const L = { buy: held ? '추가매수 고려' : '신규 매수 후보', hold: held ? '보유 유지' : '관망', watch: held ? '주의 관찰' : '관망', reduce: held ? '비중축소 검토' : '매수 비추천', exit: held ? '매도 경고' : '진입 금지' };
+    return { level, label: L[level], reasons };
+  }
   function signal(sc, o) {
+    if (sc.mode === 'long') return signalLong(sc, o);
     const m = sc.metrics, cfg = o.cfg || DEF_CFG, held = !!o.held, p = o.pnlPct, reasons = [];
     const t = sc.total;
     const trendBroken = m.px < m.ma60 && m.ma20 < m.ma60;
@@ -434,6 +570,28 @@ const FD = (function () {
       out.push({ st, t, sc });
     }
     out.sort((a, b) => b.sc.total - a.sc.total);
+    out.forEach((o, i) => (o.rank = i + 1));
+    return out;
+  }
+
+  /* 배당 매력도 순위: 배당수익률 1~20%인 보통주(ETF 제외). 배당 점수 60% + 재무 20% + 안전성 20% (재무 자료가 없으면 나머지로 환산) */
+  function divRankAt(stocks, date, minTV) {
+    const out = [], Wb = Object.assign({}, DEF_W, { mode: 'base', noVal: 1 });
+    for (const st of stocks) {
+      if (st.market === 'ETF' || !st.fund) continue;
+      const t = idxOf(st, date);
+      if (t == null || t < MIN_IDX) continue;
+      const di = divInfo(st.fund, st.c[t]);
+      if (!di || !di.pays || di.yld < 1 || di.yld > 20) continue;
+      const sc = scoreAt(st, t, Wb);
+      if (!sc || sc.metrics.tv20 < (minTV || 0)) continue;
+      const fin = finScore(st.fund, st.sector);
+      const it = [[di.score, 0.6], [sc.parts.safe, 0.2]];
+      if (fin != null) it.push([fin, 0.2]);
+      const ws = it.reduce((a, x) => a + x[1], 0);
+      out.push({ st, t, sc, div: di, fin, safe: sc.parts.safe, attract: it.reduce((a, x) => a + x[0] * x[1], 0) / ws });
+    }
+    out.sort((a, b) => b.attract - a.attract);
     out.forEach((o, i) => (o.rank = i + 1));
     return out;
   }
@@ -672,7 +830,7 @@ const FD = (function () {
     return { stocks, skipped };
   }
 
-  return { PROFILES, VAL_SHARE, valScore, searchStocks, DEF_W, DEF_CFG, MIN_IDX, scoreAt, signal, tags, rankAt, marketStats, computePositions, analyzePortfolio, suggestions, genSample, parseMarketCSV, idxOf, getInd, tradingDates };
+  return { setMode, finScore, divInfo, divRankAt, setLegacy, setUniverse, universeRef, rsMap, PROFILES, VAL_SHARE, valScore, searchStocks, DEF_W, DEF_CFG, MIN_IDX, scoreAt, signal, tags, rankAt, marketStats, computePositions, analyzePortfolio, suggestions, genSample, parseMarketCSV, idxOf, getInd, tradingDates };
 })();
 
 
@@ -860,10 +1018,11 @@ var _FD = FD;
      밸류에이션은 과거 시점 값이 없어 제외하고 계산합니다. 벤치마크는 비교 종목 전체의 동일가중 평균 수익률입니다. */
   function paperTrade(stocks, o) {
     o = o || {};
-    const W = Object.assign({}, o.W || FD.DEF_W, { noVal: 1 }), cfg = Object.assign({}, FD.DEF_CFG, o.cfg || {});
+    const W = Object.assign({}, o.W || FD.DEF_W, { noVal: 1 }, o.legacy != null ? { legacy: o.legacy ? 1 : 0 } : {}, o.mode ? { mode: o.mode } : {}), cfg = Object.assign({}, FD.DEF_CFG, o.cfg || {});
     const maxPos = o.maxPos || 8, capital = o.capital || 1e8, feeR = o.fee == null ? 0.00015 : o.fee, taxR = o.tax == null ? 0.0018 : o.tax, slipR = o.slip == null ? 0.001 : o.slip;
     const stopLoss = o.stopLoss != null ? o.stopLoss : cfg.stopLoss, maxW = (cfg.maxWeight || 25) / 100;
     const sig = Object.assign({}, cfg, { stopLoss });
+    if (FD.universeRef() !== stocks) FD.setUniverse(stocks);
     const lastD = stocks.reduce((m, s) => (s.d[s.d.length - 1] > m ? s.d[s.d.length - 1] : m), '');
     // 유니버스: ETF 제외, 최근 거래대금 상위 N종목(계산 시간 제한)
     let uni = stocks.filter((s) => s.market !== 'ETF' && s.c.length > FD.MIN_IDX + 5);
@@ -1072,12 +1231,14 @@ var _FD = FD;
   /* ---------- 상태 ---------- */
   const SAMPLE_END = '2026-11-20';
   let G = { stocks: [], byCode: {}, dates: [], rankDates: [], asOf: '', isSample: true };
-  let S = { trades: [], cash: 0, nextId: 1, W: Object.assign({}, FD_.DEF_W), cfg: Object.assign({}, FD_.DEF_CFG), ideas: [], events: [], watch: [], vp: [], profile: 'default', customW: null };
+  let S = { trades: [], cash: 0, nextId: 1, W: Object.assign({}, FD_.DEF_W), cfg: Object.assign({}, FD_.DEF_CFG), ideas: [], events: [], watch: [], vp: [], profile: 'default', customW: null, px2: true };
   let UI = { tab: 'home', mk: 'KOSPI', rankDate: null, filter: 'all', sheet: null, tf: null, sub: { pf: 'hold', mk: 'rank', idea: 'ideas' }, ideaF: 'all', evShowDone: false, pick: {} };
   let M = { series: {}, asof: '', isSample: true };
   const EXT_ACT = {}, EXT_IN = {};
-  let NEWS = null, DART = null, VAL = null, EVT = null;
-  const stateJSON = () => JSON.stringify({ trades: S.trades, cash: S.cash, nextId: S.nextId, W: S.W, cfg: S.cfg, ideas: S.ideas, events: S.events, watch: S.watch, profile: S.profile, customW: S.customW, vp: S.vp });
+  let NEWS = null, DART = null, VAL = null, EVT = null, FUND = null;
+  const modeOf = () => (S.profile === 'short' ? 'short' : S.profile === 'long' ? 'long' : 'base');
+  const syncMode = () => FD_.setMode(modeOf()); // 단기형·중장기형은 점수식이 다르고, 기본·내 설정은 기본 점수식
+  const stateJSON = () => JSON.stringify({ trades: S.trades, cash: S.cash, nextId: S.nextId, W: S.W, cfg: S.cfg, ideas: S.ideas, events: S.events, watch: S.watch, profile: S.profile, customW: S.customW, vp: S.vp, px2: S.px2 });
   const slim = (s) => ({ code: s.code, name: s.name, market: s.market, sector: s.sector, d: s.d, c: s.c, v: s.v, f: s.f, i: s.i });
   const kv = {
     _db: null,
@@ -1090,6 +1251,7 @@ var _FD = FD;
 
   const sameW = (a, b) => Object.keys(FD_.DEF_W).every((k) => +a[k] === +b[k]);
   function detectProfile() { return sameW(S.W, FD_.DEF_W) ? 'default' : sameW(S.W, FD_.PROFILES.short.W) ? 'short' : sameW(S.W, FD_.PROFILES.long.W) ? 'long' : 'custom'; }
+  function applyFund() { if (G.stocks) G.stocks.forEach((s) => { const f = FUND && FUND.stocks[s.code]; s.fund = f || null; s._sc = null; }); }
   function applyVal() { if (G.stocks) G.stocks.forEach((s) => { const v = VAL && VAL.stocks[s.code]; s.val = v ? { per: v[0], pbr: v[1], roe: v[2], fy: v[3] } : null; }); }
   function setData(stocks, isSample) {
     G.stocks = stocks; G.isSample = isSample; G.byCode = {};
@@ -1097,6 +1259,8 @@ var _FD = FD;
     let longest = stocks[0];
     stocks.forEach((s) => { G.byCode[s.code] = s; s.d.forEach((d) => ds.add(d)); if (s.d.length > longest.d.length) longest = s; });
     applyVal();
+    applyFund();
+    FD_.setUniverse(stocks);
     G.dates = Array.from(ds).sort();
     G.asOf = G.dates[G.dates.length - 1];
     const first = longest.d[MIN_IDX];
@@ -1147,6 +1311,7 @@ var _FD = FD;
     if (d.W) S.W = Object.assign({}, FD_.DEF_W, d.W);
     S.customW = d.customW && typeof d.customW === 'object' ? Object.assign({}, FD_.DEF_W, d.customW) : null;
     S.profile = ['short', 'long', 'custom', 'default'].includes(d.profile) ? d.profile : detectProfile();
+    S.px2 = d.px2 !== false; FD_.setLegacy(!S.px2); syncMode();
     if (d.cfg) S.cfg = Object.assign({}, FD_.DEF_CFG, d.cfg);
   }
   async function loadData() {
@@ -1164,6 +1329,7 @@ var _FD = FD;
       if (r && r.ok) { const p = FD_.parseMacro(await r.text()); if (p.macro && (!mc || p.macro.asof >= mc.asof)) { mc = p.macro; kv.set('macro', mc); } }
     } catch (e) { /* 파일 없음 */ }
     try { const r = await Promise.race([fetch('data/valuation.json', { cache: 'no-cache' }), to(20000)]); if (r && r.ok) { const j = await r.json(); if (j && j.stocks) VAL = j; } } catch (e) { /* 밸류에이션 자료 없음 */ }
+    try { const r = await Promise.race([fetch('data/fundamental.json', { cache: 'no-cache' }), to(20000)]); if (r && r.ok) { const j = await r.json(); if (j && j.stocks) FUND = j; } } catch (e) { /* 재무 확장·배당 자료 없음 */ }
     try { const r = await Promise.race([fetch('data/events.json', { cache: 'no-cache' }), to(15000)]); if (r && r.ok) { const j = await r.json(); if (j && Array.isArray(j.items)) EVT = j; } } catch (e) { /* 이벤트 없음 */ }
     try { const r = await Promise.race([fetch('data/dart.json', { cache: 'no-cache' }), to(12000)]); if (r && r.ok) { const j = await r.json(); if (j && j.stocks) DART = j; } } catch (e) { /* 공시 없음 */ }
     try { const r = await Promise.race([fetch('data/news.json', { cache: 'no-cache' }), to(12000)]); if (r && r.ok) { const j = await r.json(); if (j && j.stocks) NEWS = j; } } catch (e) { /* 뉴스 없음 */ }
@@ -1257,6 +1423,7 @@ var _FD = FD;
       h += rankRows(mk, G.asOf).slice(0, 3).map((o) => rowRank(o, held[o.st.code] && held[o.st.code].qty > 0, G.asOf)).join('');
       h += '</div>';
     }
+    h += divHome();
     return h + homeExtra();
   }
 
@@ -1340,9 +1507,12 @@ var _FD = FD;
       <div class="card"><h2>매크로 지표<small>${M.isSample ? '샘플(가상) 지표' : '기준일 ' + (M.asof || '')}</small></h2><p class="ink2" style="margin:0 0 10px;font-size:13px">금리, 환율, 물가 시계열(macro.json)을 불러옵니다. data/macro.json이 있으면 자동으로 읽습니다.</p><div class="row wrap"><button class="btn" data-act="macro-import">macro.json 가져오기</button>${M.isSample ? '' : '<button class="btn ghost" data-act="macro-sample">샘플로 되돌리기</button>'}</div></div>
       <div class="card"><h2>매력도 가중치<small>합계 ${wsum} → 비율로 환산</small></h2>
       <div class="seg" role="group" aria-label="가중치 유형">${[['short', FD_.PROFILES.short.label], ['long', FD_.PROFILES.long.label], ['custom', '내 설정']].map(([k, l]) => `<button data-act="w-prof" data-p="${k}" aria-pressed="${S.profile === k}">${l}</button>`).join('')}</div>
+      <div class="hint" style="margin:6px 0 4px"><b>점수식</b>: ${S.profile === 'short' ? '단기형 전용' : S.profile === 'long' ? '중장기형 전용' : '기본'} — 단기형·중장기형은 가중치뿐 아니라 계산 방식과 매수·매도 신호도 다릅니다. 기본·내 설정은 이동평균·수급·모멘텀에 밸류에이션을 더한 기본 방식입니다.</div>
       <div class="hint" style="margin:6px 0 8px">${S.profile === 'short' ? esc(FD_.PROFILES.short.desc) : S.profile === 'long' ? esc(FD_.PROFILES.long.desc) : S.profile === 'custom' ? '직접 조정한 비율입니다. 아래 슬라이더를 움직이면 이 기기에 자동 저장되고, 단기형·중장기형으로 바꿨다가 "내 설정"을 누르면 다시 불러옵니다.' : '기본 균형형입니다. 단기형·중장기형을 고르거나 아래에서 직접 조정할 수 있습니다.'}</div>
       ${PART.map(([k, l]) => sl('w-' + k, l, S.W[k], 0, 50, 5, '')).join('')}
       <div class="hint">현재 비율: ${PART.map(([k, l]) => `${l} ${((S.W[k] / wsum) * 100).toFixed(0)}%`).join(' · ')}</div>
+      <div class="row" style="margin:8px 0 2px;justify-content:space-between"><span style="font-size:14px"><b>52주 신고가·상대강도 반영</b></span><button class="btn sm ${S.px2 ? '' : 'ghost'}" data-act="px2-toggle" aria-pressed="${S.px2}">${S.px2 ? '켜짐' : '꺼짐'}</button></div>
+      <div class="hint">켜면 추세 점수의 40%를 52주 고점 근접도로, 모멘텀 점수의 30%를 전 종목 대비 60·120일 수익률 순위(상대강도)로 채웁니다. 끄면 이전 방식입니다. 가상투자 과거 재생에서 켜고 끈 결과를 비교해 볼 수 있습니다.</div>
       <div class="hint">가치/안전성은 변동성·낙폭·과열(안전성)과 밸류에이션(PER·PBR·ROE)을 절반씩 합친 지표입니다. 밸류에이션 자료가 없는 종목은 안전성만 반영합니다.</div>
       <button class="btn sm ghost" style="margin-top:8px" data-act="w-reset">기본값으로</button></div>
       <div class="card"><h2>운용 규칙</h2>
@@ -1387,11 +1557,11 @@ var _FD = FD;
     const sg = FD_.signal(sc, { held, pnlPct, cfg: S.cfg });
     const wsum = Object.values(S.W).reduce((a, b) => a + b, 0) || 1;
     const expl = {
-      trend: `종가 ${fn(m.px)} ${m.px > m.ma20 ? '>' : '<'} 20일선 ${fn(m.ma20)}, ${m.px > m.ma60 ? '>' : '<'} 60일선 ${fn(m.ma60)}`,
+      trend: sc.mode === 'long' ? `종가 ${fn(m.px)} ${m.px > m.ma60 ? '>' : '<'} 60일선 ${fn(m.ma60)}, 60일선 ${m.ma60up ? '상승' : '하락'} 중` + (m.near52 != null ? ` · 52주 고점(${fn(m.hi52)}) 대비 ${fpct((m.near52 - 1) * 100)}` : '') : `종가 ${fn(m.px)} ${m.px > m.ma20 ? '>' : '<'} 20일선 ${fn(m.ma20)}, ${m.px > m.ma60 ? '>' : '<'} 60일선 ${fn(m.ma60)}` + (m.near52 != null ? ` · 52주 고점(${fn(m.hi52)}) 대비 ${fpct((m.near52 - 1) * 100)}` : ''),
       flow: `5일 외인 ${fsign(m.foreign5, 0)}억 · 기관 ${fsign(m.inst5, 0)}억, 20일 합계 ${fsign(m.flow20, 0)}억`,
-      mom: `RSI ${m.rsi.toFixed(0)}, MACD ${m.hist > 0 ? '강세' : '약세'}, 20일 수익률 ${fpct(m.ret20 * 100)}`,
+      mom: sc.mode === 'long' ? `60일 수익률 ${fpct(m.ret60 * 100)}` + (m.rs != null ? ` · 상대강도 상위 ${Math.max(1, 100 - Math.round(m.rs))}% (전 종목 대비 60·120일 수익률)` : '') : `RSI ${m.rsi.toFixed(0)}, MACD ${m.hist > 0 ? '강세' : '약세'}, 20일 수익률 ${fpct(m.ret20 * 100)}` + (m.rs != null ? ` · 상대강도 상위 ${Math.max(1, 100 - Math.round(m.rs))}% (전 종목 대비 60·120일 수익률)` : ''),
       vol: `최근 5일 거래량이 20일 평균의 ${m.vr.toFixed(2)}배`,
-      risk: `안전성 ${sc.parts.safe.toFixed(0)}점(20일 변동성 ${m.vol20.toFixed(1)}%, 120일 고점 대비 ${fpct(m.dd * 100)})` + (sc.val != null ? ` + 밸류에이션 ${sc.val.toFixed(0)}점을 절반씩 결합` : ' · 밸류에이션 자료가 없어 안전성만 반영'),
+      risk: sc.mode === 'long' ? `안전성 ${sc.parts.safe.toFixed(0)}점(변동성 ${m.vol20.toFixed(1)}%, 120일 고점 대비 ${fpct(m.dd * 100)})` + [sc.val != null ? `밸류에이션 ${sc.val.toFixed(0)}` : '', sc.fin != null ? `재무 ${sc.fin.toFixed(0)}` : '', sc.div && sc.div.score != null ? `배당 ${sc.div.score.toFixed(0)}` : ''].filter(Boolean).map((x) => ' · ' + x).join('') + ' (비중 30·30·25·15, 자료 있는 항목만 환산)' : sc.mode === 'short' ? `안전성 ${sc.parts.safe.toFixed(0)}점(20일 변동성 ${m.vol20.toFixed(1)}%, 120일 고점 대비 ${fpct(m.dd * 100)}) · 단기형은 밸류에이션을 점수에 넣지 않습니다` : `안전성 ${sc.parts.safe.toFixed(0)}점(20일 변동성 ${m.vol20.toFixed(1)}%, 120일 고점 대비 ${fpct(m.dd * 100)})` + (sc.val != null ? ` + 밸류에이션 ${sc.val.toFixed(0)}점을 절반씩 결합` : ' · 밸류에이션 자료가 없어 안전성만 반영'),
     };
     const ref = [];
     const lo20 = Math.min.apply(null, st.c.slice(t - 19, t + 1)), hi20 = Math.max.apply(null, st.c.slice(t - 19, t + 1));
@@ -1405,7 +1575,7 @@ var _FD = FD;
       <div class="card"><h2>최근 ${Math.min(90, t + 1)}거래일<small>종가 · 외인+기관 순매수</small></h2>${chartSVG(st, t, 90)}<div class="rd num" id="chart-read">차트를 터치하면 일별 값이 표시됩니다.</div>
       <div class="lg"><span><i style="background:var(--ink)"></i>종가</span><span><i style="background:#d28a00"></i>20일선</span><span><i style="background:#8a63d2"></i>60일선</span><span><i style="background:var(--up)"></i>순매수</span><span><i style="background:var(--dn)"></i>순매도</span></div></div>
       <div class="card"><h2>점수 구성<small>가중치 반영</small></h2>${PART.map(([k, l]) => `<div class="part"><span>${l} <small class="mute">${((S.W[k] / wsum) * 100).toFixed(0)}%</small></span><div class="bar"><i style="width:${sc.parts[k]}%;background:${sc.parts[k] >= 70 ? 'var(--s-hi)' : sc.parts[k] >= 50 ? 'var(--s-mid)' : 'var(--s-lo)'}"></i></div><b class="num">${sc.parts[k].toFixed(0)}</b></div><div class="expl">${esc(expl[k])}</div>`).join('')}</div>`;
-    h += valCard(code, sc);
+    h += valCard(code, sc) + fundCard(code, sc);
     if (held) h += `<div class="card"><h2>내 포지션</h2><div class="tiles"><div class="tile"><div class="k">수량 · 평단</div><div class="v num" style="font-size:15px">${fn(pos.qty)}주 · ${fn(pos.avg)}</div></div><div class="tile"><div class="k">평가손익</div><div class="v num ${cls(pnlPct)}" style="font-size:15px">${fpct(pnlPct)}</div><div class="s num ${cls(pnlPct)}">${fsign((m.px - pos.avg) * pos.qty)}원</div></div></div></div>`;
     h += `<div class="row"><button class="btn sp" data-act="trade-new" data-code="${code}" data-side="buy">매수 기록</button>${held ? `<button class="btn ghost sp" data-act="trade-new" data-code="${code}" data-side="sell">매도 기록</button>` : ''}</div>
       <button class="btn soft block" style="margin-top:8px" data-act="wl-toggle" data-code="${code}">${S.watch.some((w) => w.code === code) ? '★ 관심종목 해제' : '☆ 관심종목에 추가'}</button>
@@ -1713,7 +1883,57 @@ function valCard(code, sc) {
     <div class="hint">OpenDART의 직전 사업연도 당기순이익·자본총계와 최근 시가총액으로 계산한 값이라, 증권사가 보여 주는 PER·PBR(지배주주 기준·추정치)과 조금 다를 수 있습니다.</div></div>`;
 }
 
+/* ---------- 재무 확장·배당 (OpenDART 자동, fundamental.json) ---------- */
+function divTrend(d) { return d[0] > d[1] ? ['증가', 'up'] : d[0] < d[1] ? ['감소', 'dn'] : ['유지', 'mute']; }
+function divHome() {
+  const n = UI.divN === 10 ? 10 : 3;
+  let h = `<div class="sec-h"><h2>배당 매력도 TOP${n}</h2><button class="btn sm soft" data-act="div-more">${n === 3 ? 'TOP10 보기' : '접기'}</button></div><div class="card list">`;
+  const rk = G.isSample || !FUND ? [] : FD_.divRankAt(G.stocks, G.asOf, S.cfg.minTV);
+  if (!rk.length) {
+    h += `<div class="empty" style="padding:8px">${G.isSample ? '샘플 데이터에는 배당 자료가 없습니다.' : !FUND ? '배당 자료가 아직 없습니다. OpenDART 키(DART_KEY)가 등록되어 있다면 Actions의 "Update data"를 한 번 실행하면 data/fundamental.json이 만들어집니다.' : '조건에 맞는 종목이 없습니다. (배당수익률 1~20%, 최소 거래대금 기준)'}</div></div>`;
+    return h;
+  }
+  const held = heldQty();
+  h += rk.slice(0, n).map((o) => {
+    const m = o.sc.metrics, tr = divTrend(o.div.dps);
+    return `<button class="item" data-act="stock" data-code="${o.st.code}" data-date="${G.asOf}">
+      <div class="rk ${o.rank <= 3 ? 'first' : ''}"><b>${o.rank}</b></div>
+      <div class="main"><div class="nm">${esc(o.st.name)}${held[o.st.code] && held[o.st.code].qty > 0 ? '<span class="chip tag c-own">보유</span>' : ''}</div>
+        <div class="sub">${o.st.code} · ${esc(o.st.sector)}</div>
+        <div class="tags"><span class="chip tag">배당수익률 ${o.div.yld.toFixed(1)}%</span><span class="chip tag">${o.div.payout != null ? '배당성향 ' + o.div.payout.toFixed(0) + '%' : '주당 ' + fn(o.div.dps[0]) + '원'}</span><span class="chip tag">전년 대비 ${tr[0]}</span></div></div>
+      <div class="px num"><b>${fn(m.px)}</b><small class="${cls(m.ret1)}">${arrow(m.ret1)} ${fpct(m.ret1 * 100, 2)}</small></div>
+      ${ring(o.attract, 42)}</button>`;
+  }).join('');
+  h += `</div><div class="hint" style="margin:-4px 4px 8px">배당 점수 60% + 재무 20% + 안전성 20%. 배당수익률은 오늘 종가 기준, 배당금은 직전 사업보고서 기준입니다.</div>`;
+  return h;
+}
+function fundCard(code, sc) {
+  const st = G.byCode[code];
+  if (!st || st.market === 'ETF') return '';
+  const f = st.fund, long = sc && sc.mode === 'long';
+  if (!f) return `<div class="card"><h2>재무·배당<small>OpenDART 자동</small></h2><div class="empty" style="padding:6px">${FUND ? '이 종목의 재무·배당 자료가 없습니다. 신규 상장·우선주이거나 사업보고서가 아직 없는 종목일 수 있습니다.' : '아직 연결되지 않았습니다. OpenDART 인증키(DART_KEY)를 등록하고 자동 갱신을 한 번 실행하면 채워집니다.'}</div></div>`;
+  const px = sc ? sc.metrics.px : st.c[st.c.length - 1], fs = FD_.finScore(f, st.sector), di = FD_.divInfo(f, px);
+  const bar = (v, l, note) => `<div class="part"><span>${l}${note ? ` <small class="mute">${note}</small>` : ''}</span><div class="bar"><i style="width:${v}%;background:${v >= 70 ? 'var(--s-hi)' : v >= 50 ? 'var(--s-mid)' : 'var(--s-lo)'}"></i></div><b class="num">${v == null ? '-' : v.toFixed(0)}</b></div>`;
+  const pc = (x) => (x == null ? '-' : (x > 0 ? '+' : '') + x.toFixed(1) + '%');
+  const fin = FIN_NA_RE.test(st.sector || '');
+  let h = `<div class="card"><h2>재무·배당<small>${f.fy || ''}년 사업보고서 기준 · 자동</small></h2>`;
+  if (fs != null) {
+    h += bar(fs, '재무 점수', long ? '가치/안전성의 25%' : '참고용 · 중장기형에서 반영');
+    h += `<div class="expl">매출 ${pc(f.rg)} · 영업이익 ${pc(f.og)} · 영업이익률 ${f.om != null ? f.om.toFixed(1) + '%' : '-'}${fin ? '' : ` · 부채비율 ${f.dr != null ? (f.dr >= 999 ? '자본잠식' : f.dr.toFixed(0) + '%') : '-'}`}${!fin && f.oc != null ? ` · 영업현금흐름 ${fn(f.oc)}억${f.ni > 0 ? ' (순이익의 ' + (f.oc / f.ni).toFixed(1) + '배)' : ''}` : ''}</div>`;
+    if (fin) h += '<div class="hint">금융업은 부채비율·영업현금흐름을 점수에서 제외합니다.</div>';
+  } else h += '<div class="expl">성장·수익성 자료가 없습니다.</div>';
+  if (di && di.pays) {
+    const tr = divTrend(di.dps);
+    h += bar(di.score, '배당 점수', long ? '가치/안전성의 15%' : '참고용 · 중장기형에서 반영');
+    h += `<div class="expl">주당 배당금 ${di.dps.slice().reverse().map((x) => fn(x)).join(' → ')}원(3년 전→최근) · 배당수익률 ${di.yld.toFixed(1)}%(오늘 종가 기준)${di.payout != null ? ` · 배당성향 ${di.payout.toFixed(0)}%` : ''} · <span class="${tr[1]}">전년 대비 ${tr[0]}</span></div>`;
+  } else if (di && di.score == null) h += '<div class="expl">최근 3년간 현금배당이 없습니다. 중장기형 점수에서는 배당 항목을 빼고 계산합니다.</div>';
+  h += '<div class="hint">직전 사업연도 기준이라 분기·중간배당이나 올해 변경분은 반영이 늦습니다. 매력도에는 중장기형에서만 점수로 반영됩니다.</div></div>';
+  return h;
+}
+const FIN_NA_RE = /금융|은행|보험|증권|캐피탈|카드|지주/;
+
 Object.assign(EXT_ACT, {
+  'div-more': () => { UI.divN = UI.divN === 10 ? 3 : 10; rerender(); },
   'wl-add': () => {
     let code = UI.pick.wl; const q = vOf('wl-q');
     if (!code && q) { const r = FD_.searchStocks(G.stocks, q, 1); if (r.length) code = r[0].code; }
@@ -1775,11 +1995,12 @@ function ideaCard(i) {
 const PT = { start: 'max', prof: 'cur', n: 8, stop: 8, all: false, cache: {} };
 function ptRun() {
   const W = PT.prof === 'short' ? FD_.PROFILES.short.W : PT.prof === 'long' ? FD_.PROFILES.long.W : S.W;
-  const key = [G.asOf, G.stocks.length, PT.start, PT.n, PT.stop, S.cfg.maxWeight, S.cfg.minTV, FD_.DEF_W && Object.keys(W).map((k) => W[k]).join(',')].join('|');
+  const mode = PT.prof === 'short' ? 'short' : PT.prof === 'long' ? 'long' : modeOf();
+  const key = [mode, S.px2 ? 'p2' : 'p1', G.asOf, G.stocks.length, PT.start, PT.n, PT.stop, S.cfg.maxWeight, S.cfg.minTV, FD_.DEF_W && Object.keys(W).map((k) => W[k]).join(',')].join('|');
   if (PT.cache.key === key) return PT.cache.res;
   const days = G.dates.filter((d) => d >= (G.rankDates[0] || ''));
   const start = PT.start === 'max' ? '' : days[Math.max(0, days.length - (PT.start === '3m' ? 63 : 126))];
-  const res = FD_.paperTrade(G.stocks, { W, maxPos: PT.n, stopLoss: PT.stop, cfg: S.cfg, start });
+  const res = FD_.paperTrade(G.stocks, { W, mode, maxPos: PT.n, stopLoss: PT.stop, cfg: S.cfg, start });
   PT.cache = { key, res }; return res;
 }
 function ptChart(cv) {
@@ -1821,7 +2042,7 @@ function viewPaper() {
   const opt = (k, vals) => `<div class="row wrap" style="gap:6px;margin-top:8px"><span class="ink2" style="font-size:13px;width:64px">${k[1]}</span>${vals.map(([v, l]) => `<button class="btn sm ${String(PT[k[0]]) === String(v) ? '' : 'ghost'}" data-act="pt-set" data-k="${k[0]}" data-v="${v}" aria-pressed="${String(PT[k[0]]) === String(v)}">${l}</button>`).join('')}</div>`;
   let h = vpCard() + `<div class="card"><h2>과거 재생<small>매력도 신규 매수 후보를 과거에 그대로 따라 샀다면</small></h2>
     ${opt(['start', '기간'], [['max', '최대'], ['6m', '6개월'], ['3m', '3개월']])}${opt(['prof', '가중치'], [['cur', '현재 설정'], ['short', '단기형'], ['long', '중장기형']])}${opt(['n', '종목 수'], [[5, '5'], [8, '8'], [10, '10']])}${opt(['stop', '손절'], [[5, '-5%'], [8, '-8%'], [12, '-12%']])}
-    <div class="hint" style="margin-top:8px">신호는 그날 종가로 계산하고 다음 거래일 종가에 체결한다고 가정합니다. 수수료·세금·슬리피지를 반영하고, 신호가 매도·비중축소로 바뀌거나 손절 기준에 닿으면 매도합니다. 값을 바꾸면 바로 다시 계산합니다.</div></div>`;
+    <div class="hint" style="margin-top:8px">단기형은 20일선·수급 중심, 중장기형은 60일선·상대강도 중심의 별도 점수식과 신호 규칙(손절 폭 2배)으로 재생합니다. 밸류에이션·재무·배당은 과거 시점 자료가 없어 재생에서는 빠집니다. 신호는 그날 종가로 계산하고 다음 거래일 종가에 체결한다고 가정합니다. 수수료·세금·슬리피지를 반영하고, 신호가 매도·비중축소로 바뀌거나 손절 기준에 닿으면 매도합니다. 값을 바꾸면 바로 다시 계산합니다.</div></div>`;
   const r = ptRun();
   if (!r) return h + '<div class="card empty"><b>재생할 기간이 부족합니다</b>가격 이력이 충분히 쌓이면(약 70거래일 이상) 표시됩니다.</div>';
   const s = r.stats, ex = s.ret - s.bench;
@@ -2176,11 +2397,12 @@ function allSugg(an) {
       case 'reset-all': openSheet(sheetConfirm('모든 거래 기록과 예수금을 삭제합니다. 되돌릴 수 없습니다.', 'reset-yes')); break;
       case 'reset-yes': S.trades = []; S.cash = 0; S.nextId = 1; store.save(); closeSheet(); render(); toast('거래 기록을 삭제했습니다.'); break;
       default: if (EXT_ACT[a]) EXT_ACT[a](el, d); break;
-      case 'w-reset': S.W = Object.assign({}, FD_.DEF_W); S.cfg = Object.assign({}, FD_.DEF_CFG); S.profile = 'default'; store.save(); rerender(); toast('기본값으로 되돌렸습니다.'); break;
+      case 'w-reset': S.W = Object.assign({}, FD_.DEF_W); S.cfg = Object.assign({}, FD_.DEF_CFG); S.profile = 'default'; syncMode(); store.save(); rerender(); toast('기본값으로 되돌렸습니다.'); break;
+      case 'px2-toggle': S.px2 = !S.px2; FD_.setLegacy(!S.px2); store.save(); rerender(); toast(S.px2 ? '52주 신고가·상대강도를 반영합니다.' : '이전 방식(이동평균·RSI 중심)으로 계산합니다.'); break;
       case 'w-prof': {
         const p = d.p;
         if (p === 'custom') S.W = Object.assign({}, S.customW || S.W); else S.W = Object.assign({}, FD_.PROFILES[p].W);
-        S.profile = p; if (p === 'custom' && !S.customW) S.customW = Object.assign({}, S.W);
+        S.profile = p; syncMode(); if (p === 'custom' && !S.customW) S.customW = Object.assign({}, S.W);
         store.save(); rerender(); toast(p === 'custom' ? '내 설정을 불러왔습니다.' : FD_.PROFILES[p].label + ' 가중치를 적용했습니다.'); break;
       }
     }
@@ -2204,7 +2426,7 @@ function allSugg(an) {
     if (k === 'tfdate') { UI.tf.priceAuto = true; tfRefresh(); }
     if (k === 'range') {
       const id = el.id;
-      if (id.startsWith('w-')) { S.W[id.slice(2)] = +el.value; S.profile = 'custom'; S.customW = Object.assign({}, S.W); } else S.cfg[id.slice(2)] = +el.value;
+      if (id.startsWith('w-')) { S.W[id.slice(2)] = +el.value; S.profile = 'custom'; syncMode(); S.customW = Object.assign({}, S.W); } else S.cfg[id.slice(2)] = +el.value;
       store.save(); rerender();
     }
     if (k === 'file' && el.files[0]) { const rd = new FileReader(); rd.onload = () => { $('#im-text').value = String(rd.result).slice(0, 30e6); }; rd.readAsText(el.files[0]); }
