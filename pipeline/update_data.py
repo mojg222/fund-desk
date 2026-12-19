@@ -645,7 +645,7 @@ def dart_pick(rows):
     return None
 
 
-def dart_financials(corp_codes, fy, key, get_text, pause=0.3, batch=100, stock_of=None):
+def dart_financials(corp_codes, fy, key, get_text, pause=0.3, batch=100, stock_of=None, pick=None):
     """{corp_code: (순이익, 자본총계, 구분)}. 다중회사 주요계정(100개씩) 우선, 실패하면 회사별 조회로 대체."""
     import urllib.parse
     out = {}
@@ -672,7 +672,7 @@ def dart_financials(corp_codes, fy, key, get_text, pause=0.3, batch=100, stock_o
                     pass
                 time.sleep(pause / 2)
         for cc, rows in rows_by.items():
-            got = dart_pick(rows)
+            got = (pick or dart_pick)(rows)
             if got:
                 out[cc] = got
         time.sleep(pause)
@@ -741,6 +741,213 @@ def fetch_valuation(out_path, key, fdr=None, get_bytes=None, get_text=None, paus
         json.dump({"asof": dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M"), "stocks": res}, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp, out_path)
     log(f"valuation.json 저장: {len(res)}종목")
+    return True
+
+
+# ---- 재무 확장(성장률·부채비율·영업현금흐름) + 배당 → fundamental.json ----
+def _num(x):
+    """'12.5' / '1,234' / '-' → float, 값이 없으면 None."""
+    t = str(x or "").replace(",", "").replace(" ", "").replace("%", "")
+    if not t or t == "-":
+        return None
+    neg = t.startswith("(") and t.endswith(")")
+    try:
+        v = float(t.strip("()"))
+    except ValueError:
+        return None
+    return -v if neg else v
+
+
+def dart_fund_pick(rows):
+    """주요계정 행들 → 매출·영업이익·순이익의 (당기, 전기), 부채총계, 자본총계. 연결(CFS) 우선."""
+    best = {}
+    for r in rows:
+        if r.get("currency") not in (None, "", "KRW"):
+            continue
+        fs = r.get("fs_div") or "OFS"
+        nm = (r.get("account_nm") or "").replace(" ", "")
+        cur, prev = _amt(r.get("thstrm_amount")), _amt(r.get("frmtrm_amount"))
+        if cur is None:
+            continue
+        d = best.setdefault(fs, {})
+        if nm in ("매출액", "수익(매출액)", "영업수익", "매출") or nm.startswith("매출액("):
+            d.setdefault("rev", (cur, prev))
+        elif nm.startswith("영업이익") or nm.startswith("영업손실"):
+            d.setdefault("op", (cur, prev))
+        elif nm == "부채총계":
+            d["liab"] = cur
+        elif nm == "자본총계":
+            d["eq"] = cur
+        elif nm.startswith("당기순이익") or nm.startswith("당기순손실"):
+            d.setdefault("ni", (cur, prev))
+    for fs, tag in (("CFS", "C"), ("OFS", "O")):
+        d = best.get(fs)
+        if d and "eq" in d and ("rev" in d or "op" in d):
+            d["tag"] = tag
+            return d
+    return None
+
+
+def _growth(pair):
+    if not pair or pair[1] is None or pair[1] <= 0:
+        return None
+    return round((pair[0] / pair[1] - 1) * 100, 1)
+
+
+def dart_div_pick(rows):
+    """배당에 관한 사항 → {'dps': [당기, 전기, 전전기 보통주 주당 현금배당금(원)], 'po': 현금배당성향(%)}. 값이 없으면 None."""
+    dps = po = None
+    for r in rows:
+        se = (r.get("se") or "").replace(" ", "")
+        stk = (r.get("stock_knd") or "").replace(" ", "")
+        if dps is None and "주당현금배당금" in se and (stk == "" or "보통" in stk):
+            v = [_num(r.get("thstrm")), _num(r.get("frmtrm")), _num(r.get("lwfr"))]
+            if any(x is not None for x in v):
+                dps = [int(x or 0) for x in v]
+        elif "현금배당성향" in se and po is None:
+            po = _num(r.get("thstrm"))
+    if dps is None and po is None:
+        return None
+    out = {}
+    if dps is not None:
+        out["dps"] = dps
+    if po is not None:
+        out["po"] = round(po, 1)
+    return out
+
+
+def dart_ocf(rows):
+    """전체 재무제표에서 영업활동현금흐름(원)을 찾습니다."""
+    for r in rows:
+        nm = (r.get("account_nm") or "").replace(" ", "")
+        if r.get("sj_div") in ("CF", None, "") and "영업활동" in nm and "현금흐름" in nm:
+            v = _amt(r.get("thstrm_amount"))
+            if v is not None:
+                return v
+    return None
+
+
+def fetch_fundamental(out_path, key, fdr=None, get_bytes=None, get_text=None, pause=0.15, year=None, ocf_top=1000):
+    """성장률·부채비율·영업이익률(주요계정, 100개씩), 배당(회사별), 영업현금흐름(시총 상위 ocf_top개, 회사별) → fundamental.json.
+    일부 회사가 실패하면 이전 파일의 값을 그대로 둡니다."""
+    import urllib.parse
+    get_bytes = get_bytes or http_bytes
+    get_text = get_text or http_get
+    if fdr is None:
+        import FinanceDataReader as fdr  # noqa: N813
+    lst = retry(lambda: fdr.StockListing("KRX"), what="KRX 종목 목록(시가총액)")
+    code_col = "Code" if "Code" in lst.columns else "Symbol"
+    caps = {str(r[code_col]).zfill(6): float(r["Marcap"] or 0) for _, r in lst.iterrows()}
+    by_code, _ = dart_corp_map(key, get_bytes)
+    codes = [c for c in by_code if caps.get(c, 0) > 0 and c[5] == "0"]  # 보통주만 (우선주는 같은 회사의 값이라 생략)
+    stock_of = {v: k for k, v in by_code.items()}
+    y = year or dt.datetime.now(KST).year - 1
+    old = {}
+    try:
+        with open(out_path, encoding="utf-8") as f:
+            old = json.load(f).get("stocks", {})
+    except Exception:  # noqa: BLE001
+        pass
+    res = {}
+    limit_hit = False
+    # 1) 주요계정
+    fin, fy_of = {}, {}
+    try:
+        for fy in (y, y - 1):
+            todo = [by_code[c] for c in codes if by_code[c] not in fin]
+            if not todo:
+                break
+            got = dart_financials(todo, str(fy), key, get_text, pause=pause, stock_of=stock_of, pick=dart_fund_pick)
+            for cc, v in got.items():
+                fin[cc] = v
+                fy_of[cc] = fy
+            log(f"  {fy}년 재무 확장: {len(got)}/{len(todo)}종목")
+    except DartLimit as e:
+        limit_hit = True
+        log(f"  [한도] {e} 지금까지 받은 값만 저장합니다.")
+    for c in codes:
+        cc = by_code[c]
+        d = fin.get(cc)
+        if not d:
+            continue
+        e = {"fy": fy_of[cc]}
+        if "rev" in d:
+            e["rg"] = _growth(d["rev"])
+            e["rv"] = round(d["rev"][0] / 1e8)
+        if "op" in d:
+            e["og"] = _growth(d["op"])
+            if "rev" in d and d["rev"][0] > 0:
+                e["om"] = round(d["op"][0] / d["rev"][0] * 100, 1)
+        if "ni" in d:
+            e["ni"] = round(d["ni"][0] / 1e8)
+        if d.get("eq") is not None and "liab" in d:
+            e["dr"] = round(d["liab"] / d["eq"] * 100, 1) if d["eq"] > 0 else 999.0
+        res[c] = {k: v for k, v in e.items() if v is not None}
+    # 2) 배당(회사별)
+    nd = 0
+    if not limit_hit:
+        try:
+            for c in codes:
+                cc = by_code[c]
+                got = None
+                for fy in (y, y - 1):
+                    q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": cc, "bsns_year": fy, "reprt_code": "11011"})
+                    try:
+                        rows = _dart_rows(f"{DART_API}/alotMatter.json?{q}", get_text)
+                    except DartLimit:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        rows = []
+                    got = dart_div_pick(rows) if rows else None
+                    time.sleep(pause)
+                    if got:
+                        break
+                if got:
+                    res.setdefault(c, {}).update(got)
+                    nd += 1
+        except DartLimit as e:
+            limit_hit = True
+            log(f"  [한도] {e} 배당은 지금까지 받은 값만 저장합니다.")
+    log(f"  배당 자료 {nd}종목")
+    # 3) 영업현금흐름(시총 상위, 회사별)
+    no = 0
+    if not limit_hit:
+        top = sorted([c for c in codes if c in res], key=lambda c: -caps.get(c, 0))[:ocf_top]
+        try:
+            for c in top:
+                cc = by_code[c]
+                fy = res[c].get("fy", y)
+                for fsd in ("CFS", "OFS"):
+                    q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": cc, "bsns_year": fy, "reprt_code": "11011", "fs_div": fsd})
+                    try:
+                        rows = _dart_rows(f"{DART_API}/fnlttSinglAcntAll.json?{q}", get_text)
+                    except DartLimit:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        rows = []
+                    time.sleep(pause)
+                    v = dart_ocf(rows) if rows else None
+                    if v is not None:
+                        res[c]["oc"] = round(v / 1e8)
+                        no += 1
+                        break
+        except DartLimit as e:
+            log(f"  [한도] {e} 영업현금흐름은 지금까지 받은 값만 저장합니다.")
+    log(f"  영업현금흐름 {no}종목")
+    # 실패한 종목은 이전 값 유지
+    kept = 0
+    for c, v in old.items():
+        if c not in res:
+            res[c] = v
+            kept += 1
+    if not res:
+        raise RuntimeError("재무 확장 자료를 한 종목도 받지 못했습니다. 기존 파일을 유지합니다.")
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"asof": dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M"), "stocks": res}, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, out_path)
+    log(f"fundamental.json 저장: {len(res)}종목 (이전 값 유지 {kept})")
     return True
 
 
@@ -885,6 +1092,11 @@ def main(argv=None):
                 fetch_valuation(os.path.join(a.out, "valuation.json"), dkey)
             except Exception as e:  # noqa: BLE001
                 log(f"[밸류에이션 실패] {str(e).replace(dkey, '***')}")
+            log("== 재무 확장·배당 ==")
+            try:
+                fetch_fundamental(os.path.join(a.out, "fundamental.json"), dkey)
+            except Exception as e:  # noqa: BLE001
+                log(f"[재무 확장 실패] {str(e).replace(dkey, '***')}")
     return 0 if ok else 1
 
 
