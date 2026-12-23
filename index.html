@@ -809,12 +809,14 @@ const FD = (function () {
     const miss = need.filter((k) => col[k] == null);
     if (miss.length) return { error: '필수 열이 없습니다: ' + miss.join(', ') + ' (date, code, close, volume 필요)' };
     const div = flowUnit === 'won' ? 1e8 : 1;
-    const by = {};
+    const by = {}, dcache = new Map(), ccache = new Map(), mcache = new Map();
+    const split = (l) => (l.indexOf('"') < 0 ? l.split(delim).map((x) => x.trim()) : splitLine(l, delim)); // 따옴표가 없으면 빠른 분할
     for (let li = 1; li < lines.length; li++) {
-      const c = splitLine(lines[li], delim), d = normDate(c[col.date]);
-      const code = (c[col.code] || '').replace(/^A(?=\d{6}$)/, '').padStart(6, '0');
+      const c = split(lines[li]);
+      let d = dcache.get(c[col.date]); if (d === undefined) { d = normDate(c[col.date]); dcache.set(c[col.date], d); }
+      let code = ccache.get(c[col.code]); if (code === undefined) { code = (c[col.code] || '').replace(/^A(?=\d{6}$)/, '').padStart(6, '0'); ccache.set(c[col.code], code); }
       if (!d || !c[col.code]) continue;
-      const mk = col.market != null ? c[col.market].toUpperCase() : '';
+      let mk = ''; if (col.market != null) { mk = mcache.get(c[col.market]); if (mk === undefined) { mk = c[col.market].toUpperCase(); mcache.set(c[col.market], mk); } }
       const s = by[code] || (by[code] = { code, name: col.name != null ? c[col.name] : code, market: /ETF|ETN|상장지수/.test(mk) ? 'ETF' : /KOSDAQ|코스닥|KSQ/.test(mk) ? 'KOSDAQ' : 'KOSPI', sector: col.sector != null ? c[col.sector] || '-' : '-', rows: [] });
       s.rows.push([d, num(c[col.close]), num(c[col.volume]), col.foreign != null ? num(c[col.foreign]) / div : 0, col.inst != null ? num(c[col.inst]) / div : 0]);
     }
@@ -1251,7 +1253,7 @@ var _FD = FD;
 
   const sameW = (a, b) => Object.keys(FD_.DEF_W).every((k) => +a[k] === +b[k]);
   function detectProfile() { return sameW(S.W, FD_.DEF_W) ? 'default' : sameW(S.W, FD_.PROFILES.short.W) ? 'short' : sameW(S.W, FD_.PROFILES.long.W) ? 'long' : 'custom'; }
-  function applyFund() { if (G.stocks) G.stocks.forEach((s) => { const f = FUND && FUND.stocks[s.code]; s.fund = f || null; s._sc = null; }); }
+  function applyFund() { if (G.stocks) G.stocks.forEach((s) => { const f = FUND && FUND.stocks[s.code]; s.fund = f && f.fy ? f : null; s._sc = null; }); }
   function applyVal() { if (G.stocks) G.stocks.forEach((s) => { const v = VAL && VAL.stocks[s.code]; s.val = v ? { per: v[0], pbr: v[1], roe: v[2], fy: v[3] } : null; }); }
   function setData(stocks, isSample) {
     G.stocks = stocks; G.isSample = isSample; G.byCode = {};
@@ -1314,28 +1316,57 @@ var _FD = FD;
     S.px2 = d.px2 !== false; FD_.setLegacy(!S.px2); syncMode();
     if (d.cfg) S.cfg = Object.assign({}, FD_.DEF_CFG, d.cfg);
   }
-  async function loadData() {
-    const to = (ms) => new Promise((_, r) => setTimeout(() => r(new Error('timeout')), ms));
-    const lastOf = (a) => a.reduce((m, st) => (st.d[st.d.length - 1] > m ? st.d[st.d.length - 1] : m), '');
-    let mk = null, mc = null, src = 'sample';
-    try { const c = await kv.get('market'); if (c && c.stocks && c.stocks.length) { mk = c.stocks; src = 'saved'; } } catch (e) { /* 샘플 */ }
-    try { const c = await kv.get('macro'); if (c && c.series) mc = c; } catch (e) { /* 샘플 */ }
-    try { // 호스팅 환경의 자동 갱신 파일
-      const r = await Promise.race([fetch('data/market.csv', { cache: 'no-cache' }), to(40000)]);
-      if (r && r.ok) { const p = FD_.parseMarketCSV(await r.text(), 'won'); if (!p.error && (!mk || lastOf(p.stocks) >= lastOf(mk))) { mk = p.stocks; src = 'auto'; kv.set('market', { stocks: p.stocks.map(slim) }); } }
-    } catch (e) { /* 파일 없음 */ }
+  /* 부팅을 빠르게: 저장된 시세로 먼저 화면을 그리고, 새 파일이 있을 때만 백그라운드에서 내려받습니다.
+     (파일이 크기 때문에 매번 받아 다시 해석하던 것이 부팅 지연의 주된 원인이었습니다) */
+  const to = (ms) => new Promise((_, r) => setTimeout(() => r(new Error('timeout')), ms));
+  const lastOf = (a) => a.reduce((m, st) => (st.d[st.d.length - 1] > m ? st.d[st.d.length - 1] : m), '');
+  async function getJSON(name, ms) { try { const r = await Promise.race([fetch('data/' + name, { cache: 'no-cache' }), to(ms)]); if (r && r.ok) return await r.json(); } catch (e) { /* 파일 없음 */ } return null; }
+  async function marketSig() { // 파일이 바뀌었는지만 가볍게 확인(HEAD)
     try {
-      const r = await Promise.race([fetch('data/macro.json', { cache: 'no-cache' }), to(12000)]);
-      if (r && r.ok) { const p = FD_.parseMacro(await r.text()); if (p.macro && (!mc || p.macro.asof >= mc.asof)) { mc = p.macro; kv.set('macro', mc); } }
+      const r = await Promise.race([fetch('data/market.csv', { method: 'HEAD', cache: 'no-cache' }), to(8000)]);
+      if (!r || !r.ok) return '';
+      const e = r.headers.get('etag'), l = r.headers.get('last-modified'), n = r.headers.get('content-length');
+      return e || l ? [e, l, n].join('|') : '';
+    } catch (e) { return ''; }
+  }
+  async function downloadMarket() { // → {stocks} | null
+    try {
+      const r = await Promise.race([fetch('data/market.csv', { cache: 'no-cache' }), to(60000)]);
+      if (r && r.ok) { const p = FD_.parseMarketCSV(await r.text(), 'won'); if (!p.error) return p.stocks; }
     } catch (e) { /* 파일 없음 */ }
-    try { const r = await Promise.race([fetch('data/valuation.json', { cache: 'no-cache' }), to(20000)]); if (r && r.ok) { const j = await r.json(); if (j && j.stocks) VAL = j; } } catch (e) { /* 밸류에이션 자료 없음 */ }
-    try { const r = await Promise.race([fetch('data/fundamental.json', { cache: 'no-cache' }), to(20000)]); if (r && r.ok) { const j = await r.json(); if (j && j.stocks) FUND = j; } } catch (e) { /* 재무 확장·배당 자료 없음 */ }
-    try { const r = await Promise.race([fetch('data/events.json', { cache: 'no-cache' }), to(15000)]); if (r && r.ok) { const j = await r.json(); if (j && Array.isArray(j.items)) EVT = j; } } catch (e) { /* 이벤트 없음 */ }
-    try { const r = await Promise.race([fetch('data/dart.json', { cache: 'no-cache' }), to(12000)]); if (r && r.ok) { const j = await r.json(); if (j && j.stocks) DART = j; } } catch (e) { /* 공시 없음 */ }
-    try { const r = await Promise.race([fetch('data/news.json', { cache: 'no-cache' }), to(12000)]); if (r && r.ok) { const j = await r.json(); if (j && j.stocks) NEWS = j; } } catch (e) { /* 뉴스 없음 */ }
+    return null;
+  }
+  async function loadData() {
+    let mk = null, mc = null, src = 'sample', cachedSig = '';
+    try { const c = await kv.get('market'); if (c && c.stocks && c.stocks.length) { mk = c.stocks; src = 'saved'; cachedSig = c.sig || ''; } } catch (e) { /* 샘플 */ }
+    try { const c = await kv.get('macro'); if (c && c.series) mc = c; } catch (e) { /* 샘플 */ }
+    G.cachedSig = cachedSig;
+    // 저장된 시세가 없으면(첫 방문) 어쩔 수 없이 먼저 받음
+    let firstDl = null;
+    const small = Promise.all(['macro.json', 'valuation.json', 'fundamental.json', 'events.json', 'dart.json', 'news.json'].map((n, i) => getJSON(n, [12000, 20000, 20000, 15000, 12000, 12000][i])));
+    if (!mk) { const sig = await marketSig(); const st = await downloadMarket(); if (st) { mk = st; src = 'auto'; kv.set('market', { stocks: st.map(slim), sig }); G.cachedSig = sig; } firstDl = true; }
+    const [jm, jv, jf, je, jd, jn] = await small;
+    if (jm) { const p = FD_.parseMacro(JSON.stringify(jm)); if (p.macro && (!mc || p.macro.asof >= mc.asof)) { mc = p.macro; kv.set('macro', mc); } }
+    if (jv && jv.stocks) VAL = jv;
+    if (jf && jf.stocks) FUND = jf;
+    if (je && Array.isArray(je.items)) EVT = je;
+    if (jd && jd.stocks) DART = jd;
+    if (jn && jn.stocks) NEWS = jn;
     if (mk) setData(mk, false); else setData(FD_.genSample(SAMPLE_END, 260), true);
     G.source = src;
     M = mc ? Object.assign({}, mc, { isSample: false }) : Object.assign({}, FD_.genMacroSample(SAMPLE_END), { isSample: true });
+    return { needRefresh: !firstDl && src === 'saved' };
+  }
+  async function refreshMarket() { // 화면을 먼저 그린 뒤 새 시세 파일이 있으면 반영
+    const sig = await marketSig();
+    if (sig && sig === G.cachedSig) return;
+    const st = await downloadMarket();
+    if (!st) return;
+    if (!G.isSample && lastOf(st) < lastOf(G.stocks)) return;
+    const changed = lastOf(st) !== lastOf(G.stocks);
+    kv.set('market', { stocks: st.map(slim), sig }); G.cachedSig = sig;
+    setData(st, false); G.source = 'auto';
+    if (changed) { toast('새 시세가 반영되었습니다'); if (!UI.sheet) render(); }
   }
 
   /* ---------- 공통 조각 ---------- */
@@ -2446,8 +2477,9 @@ function allSugg(an) {
     $('#app').innerHTML = '<div class="empty" style="padding-top:40vh">불러오는 중…</div>';
     await store.init();
     applyState(await store.load());
-    await loadData();
+    const ld = await loadData();
     render();
+    if (ld.needRefresh) refreshMarket().catch(() => {});
   })();
 })();
 
