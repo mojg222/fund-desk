@@ -168,7 +168,7 @@ def fetch_market(out_path, days=250, top_kospi=250, top_kosdaq=350, pause=0.35, 
     log(f"market.csv 저장: {len(rows)}행, 종목 {len(names)}개, 순매수 단위는 원")
 
 
-def append_etf(out_path, days=100, top_etf=5000, pause=0.15, fdr=None, keep_codes=()):
+def append_etf(out_path, days=100, top_etf=300, pause=0.1, fdr=None, keep_codes=(), workers=6):
     """KRX(pykrx) 경로는 주식만 받으므로, ETF 가격(수급 없음)은 FinanceDataReader로 받아 같은 market.csv 끝에 붙입니다.
     기존 파일의 ETF 행은 지우고 새로 받은 행으로 교체합니다. 보유·관심 종목(keep_codes)은 거래대금이 작아도 포함합니다."""
     if fdr is None:
@@ -186,20 +186,26 @@ def append_etf(out_path, days=100, top_etf=5000, pause=0.15, fdr=None, keep_code
     lst["_c"] = lst[code_col].astype(str).str.zfill(6)
     want = set(keep_codes)
     lst = lst[(lst["_c"].isin(want)) | (lst.index.isin(lst.head(top_etf).index))]
-    rows, n = [], 0
-    for _, r in lst.iterrows():
-        code = r["_c"]
-        df = retry(lambda code=code: fdr.DataReader(code, start), tries=2, what=code)
-        if df is None or len(df) < 71:
-            log(f"[ETF 제외] {code} {r.get('Name', '')}: 가격 이력 {0 if df is None else len(df)}일 (71일 미만)")
-            continue
-        nm = str(r.get("Name", code))
-        for idx, x in df.tail(days).iterrows():
-            if float(x["Close"]) <= 0:
-                continue
-            rows.append((idx.strftime("%Y%m%d"), code, nm, "ETF", "ETF", int(x["Close"]), int(x["Volume"]), 0, 0))
-        n += 1
+    from concurrent.futures import ThreadPoolExecutor
+    items = [(r["_c"], str(r.get("Name", r["_c"]))) for _, r in lst.iterrows()]
+
+    def one(it):
+        code, nm = it
+        df = retry(lambda: fdr.DataReader(code, start), tries=2, what=code)
         time.sleep(pause)
+        return code, nm, df
+
+    rows, n = [], 0
+    with ThreadPoolExecutor(max_workers=workers) as ex:  # ETF마다 한 번씩 받으므로 동시에 여러 개를 요청
+        for code, nm, df in ex.map(one, items):
+            if df is None or len(df) < 71:
+                log(f"[ETF 제외] {code} {nm}: 가격 이력 {0 if df is None else len(df)}일 (71일 미만)")
+                continue
+            for idx, x in df.tail(days).iterrows():
+                if float(x["Close"]) <= 0:
+                    continue
+                rows.append((idx.strftime("%Y%m%d"), code, nm, "ETF", "ETF", int(x["Close"]), int(x["Volume"]), 0, 0))
+            n += 1
     if n < 20:
         raise RuntimeError(f"받은 ETF가 너무 적습니다({n}개). ETF는 건너뜁니다.")
     with open(out_path, encoding="utf-8", newline="") as f:
@@ -214,6 +220,41 @@ def append_etf(out_path, days=100, top_etf=5000, pause=0.15, fdr=None, keep_code
         w.writerows(rows)
     os.replace(tmp, out_path)
     log(f"ETF {n}개 추가 (가격만, 수급 없음): {len(rows)}행")
+
+
+def slim_market(out_path, min_tv_eok=1.0, keep_codes=()):
+    """최근 20거래일 평균 거래대금이 min_tv_eok(억원) 미만인 주식(ETF 제외)을 market.csv에서 뺍니다.
+    거의 거래되지 않는 종목은 순위·후보에서도 걸러지는데 파일 크기와 앱 로딩 시간만 키우기 때문입니다.
+    keep_codes(관심종목)는 거래대금과 상관없이 남깁니다."""
+    if not min_tv_eok or min_tv_eok <= 0:
+        return 0
+    with open(out_path, encoding="utf-8", newline="") as f:
+        rd = csv.reader(f)
+        head = next(rd)
+        rows = [x for x in rd if len(x) >= 9]
+    dates = sorted({x[0] for x in rows})
+    last20 = set(dates[-20:])
+    tv = {}
+    for x in rows:
+        if x[0] in last20 and x[3] != "ETF":
+            try:
+                tv[x[1]] = tv.get(x[1], 0) + int(float(x[5])) * int(float(x[6]))
+            except ValueError:
+                pass
+    n20 = max(1, len(last20))
+    keep = set(keep_codes)
+    drop = {x[1] for x in rows if x[3] != "ETF" and x[1] not in keep and tv.get(x[1], 0) / n20 < min_tv_eok * 1e8}
+    if not drop:
+        return 0
+    kept = [x for x in rows if x[1] not in drop]
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(head)
+        w.writerows(kept)
+    os.replace(tmp, out_path)
+    log(f"거래대금 {min_tv_eok:g}억원 미만 주식 {len(drop)}개 제외: {len(rows)}행 → {len(kept)}행")
+    return len(drop)
 
 
 def fetch_market_fdr(out_path, days=250, top_kospi=1000, top_kosdaq=2000, pause=0.15, fdr=None, top_etf=5000, etf_days=130):
@@ -827,34 +868,70 @@ def dart_ocf(rows):
     return None
 
 
-def fetch_fundamental(out_path, key, fdr=None, get_bytes=None, get_text=None, pause=0.15, year=None, ocf_top=1000):
+def fetch_fundamental(out_path, key, fdr=None, get_bytes=None, get_text=None, pause=0.05, year=None, ocf_top=1000,
+                      budget_min=45, workers=6, today=None, refresh_days=14):
     """성장률·부채비율·영업이익률(주요계정, 100개씩), 배당(회사별), 영업현금흐름(시총 상위 ocf_top개, 회사별) → fundamental.json.
-    일부 회사가 실패하면 이전 파일의 값을 그대로 둡니다."""
+
+    사업보고서 값은 1년에 한 번만 바뀌므로 매번 전부 받지 않습니다.
+      - 직전 사업연도(y) 자료를 이미 받은 종목은 다시 조회하지 않습니다.
+      - 아직 y년 보고서가 없는 종목은 refresh_days(+종목별 0~6일 분산)마다 한 번만 다시 확인합니다.
+      - 회사별 조회는 workers개 스레드로 동시에 하고, budget_min분이 지나면 지금까지 받은 값을 저장하고 멈춥니다(남은 종목은 다음 실행에서 이어서).
+      - 네트워크 오류가 난 종목은 '확인함' 표시를 하지 않아 다음 실행에서 다시 시도합니다."""
+    import threading
     import urllib.parse
+    from concurrent.futures import ThreadPoolExecutor
     get_bytes = get_bytes or http_bytes
     get_text = get_text or http_get
     if fdr is None:
         import FinanceDataReader as fdr  # noqa: N813
+    today = today or dt.datetime.now(KST).date()
     lst = retry(lambda: fdr.StockListing("KRX"), what="KRX 종목 목록(시가총액)")
     code_col = "Code" if "Code" in lst.columns else "Symbol"
     caps = {str(r[code_col]).zfill(6): float(r["Marcap"] or 0) for _, r in lst.iterrows()}
     by_code, _ = dart_corp_map(key, get_bytes)
     codes = [c for c in by_code if caps.get(c, 0) > 0 and c[5] == "0"]  # 보통주만 (우선주는 같은 회사의 값이라 생략)
     stock_of = {v: k for k, v in by_code.items()}
-    y = year or dt.datetime.now(KST).year - 1
-    old = {}
+    y = year or today.year - 1
+    old, old_asof = {}, None
     try:
         with open(out_path, encoding="utf-8") as f:
-            old = json.load(f).get("stocks", {})
+            j = json.load(f)
+        old, old_asof = j.get("stocks", {}), str(j.get("asof", ""))[:10]
+        if j.get("v") == 2:
+            old_asof = None  # 새 형식: 확인 날짜(ck)가 없는 종목은 아직 확인 전
     except Exception:  # noqa: BLE001
         pass
-    res = {}
-    limit_hit = False
-    # 1) 주요계정
+
+    def checked_on(e):
+        ck = e.get("ck") or (old_asof if e.get("fy") else None)  # ck가 없는 이전 파일의 값은 파일 갱신일에 확인한 것으로 봅니다
+        try:
+            return dt.date.fromisoformat(ck) if ck else None
+        except ValueError:
+            return None
+
+    def is_due(c):
+        e = old.get(c)
+        if not e:
+            return True
+        ck = checked_on(e)
+        if ck is None:
+            return True
+        if e.get("fy") == y:
+            return False  # y년 보고서 값은 확정
+        return (today - ck).days >= refresh_days + int(c) % 7
+
+    due = [c for c in codes if is_due(c)]
+    log(f"  재무 확장 대상: 전체 {len(codes)}종목 중 새로 받을 종목 {len(due)}개 (나머지는 이전 값 유지)")
+    if not due and old:
+        log("  새로 받을 종목이 없어 fundamental.json을 그대로 둡니다.")
+        return True
+    res = {c: dict(v) for c, v in old.items()}
+    limit_hit = threading.Event()
+    # 1) 주요계정 (100개씩)
     fin, fy_of = {}, {}
     try:
         for fy in (y, y - 1):
-            todo = [by_code[c] for c in codes if by_code[c] not in fin]
+            todo = [by_code[c] for c in due if by_code[c] not in fin]
             if not todo:
                 break
             got = dart_financials(todo, str(fy), key, get_text, pause=pause, stock_of=stock_of, pick=dart_fund_pick)
@@ -863,14 +940,15 @@ def fetch_fundamental(out_path, key, fdr=None, get_bytes=None, get_text=None, pa
                 fy_of[cc] = fy
             log(f"  {fy}년 재무 확장: {len(got)}/{len(todo)}종목")
     except DartLimit as e:
-        limit_hit = True
+        limit_hit.set()
         log(f"  [한도] {e} 지금까지 받은 값만 저장합니다.")
-    for c in codes:
-        cc = by_code[c]
-        d = fin.get(cc)
+    for c in due:
+        d = fin.get(by_code[c])
         if not d:
+            if not limit_hit.is_set() and c not in res:
+                res[c] = {"ck": today.isoformat()}  # 재무 자료가 없는 종목(신규 상장 등)도 확인한 날짜를 남겨 매일 다시 묻지 않음
             continue
-        e = {"fy": fy_of[cc]}
+        e = {"fy": fy_of[by_code[c]]}
         if "rev" in d:
             e["rg"] = _growth(d["rev"])
             e["rv"] = round(d["rev"][0] / 1e8)
@@ -882,72 +960,92 @@ def fetch_fundamental(out_path, key, fdr=None, get_bytes=None, get_text=None, pa
             e["ni"] = round(d["ni"][0] / 1e8)
         if d.get("eq") is not None and "liab" in d:
             e["dr"] = round(d["liab"] / d["eq"] * 100, 1) if d["eq"] > 0 else 999.0
-        res[c] = {k: v for k, v in e.items() if v is not None}
-    # 2) 배당(회사별)
-    nd = 0
-    if not limit_hit:
+        keep = {k: v for k, v in res.get(c, {}).items() if k in ("dps", "po", "oc")}  # ck는 배당·현금흐름까지 끝나야 새로 기록
+        res[c] = dict(keep, **{k: v for k, v in e.items() if v is not None})
+    # 2) 배당 + 3) 영업현금흐름 (회사별, 동시 조회)
+    ocf_set = set(sorted((c for c in codes if c in res or c in due), key=lambda c: -caps.get(c, 0))[:ocf_top])
+    deadline = time.time() + budget_min * 60
+    stats = {"div": 0, "ocf": 0, "done": 0, "err": 0}
+    lock = threading.Lock()
+
+    def work(c):
+        if limit_hit.is_set() or time.time() > deadline or c not in res:
+            return None
+        if "fy" not in res[c]:
+            return c, {}, False
+        cc, fy0 = by_code[c], res[c]["fy"]
+        out, failed = {}, False
         try:
-            for c in codes:
-                cc = by_code[c]
-                got = None
-                for fy in (y, y - 1):
-                    q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": cc, "bsns_year": fy, "reprt_code": "11011"})
-                    try:
-                        rows = _dart_rows(f"{DART_API}/alotMatter.json?{q}", get_text)
-                    except DartLimit:
-                        raise
-                    except Exception:  # noqa: BLE001
-                        rows = []
-                    got = dart_div_pick(rows) if rows else None
-                    time.sleep(pause)
-                    if got:
-                        break
+            for fy in (y, y - 1):
+                q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": cc, "bsns_year": fy, "reprt_code": "11011"})
+                try:
+                    rows = _dart_rows(f"{DART_API}/alotMatter.json?{q}", get_text)
+                except DartLimit:
+                    raise
+                except Exception:  # noqa: BLE001
+                    rows, failed = [], True
+                time.sleep(pause)
+                got = dart_div_pick(rows) if rows else None
                 if got:
-                    res.setdefault(c, {}).update(got)
-                    nd += 1
-        except DartLimit as e:
-            limit_hit = True
-            log(f"  [한도] {e} 배당은 지금까지 받은 값만 저장합니다.")
-    log(f"  배당 자료 {nd}종목")
-    # 3) 영업현금흐름(시총 상위, 회사별)
-    no = 0
-    if not limit_hit:
-        top = sorted([c for c in codes if c in res], key=lambda c: -caps.get(c, 0))[:ocf_top]
-        try:
-            for c in top:
-                cc = by_code[c]
-                fy = res[c].get("fy", y)
+                    out.update(got)
+                    break
+            if c in ocf_set:
                 for fsd in ("CFS", "OFS"):
-                    q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": cc, "bsns_year": fy, "reprt_code": "11011", "fs_div": fsd})
+                    q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": cc, "bsns_year": fy0, "reprt_code": "11011", "fs_div": fsd})
                     try:
                         rows = _dart_rows(f"{DART_API}/fnlttSinglAcntAll.json?{q}", get_text)
                     except DartLimit:
                         raise
                     except Exception:  # noqa: BLE001
-                        rows = []
+                        rows, failed = [], True
                     time.sleep(pause)
                     v = dart_ocf(rows) if rows else None
                     if v is not None:
-                        res[c]["oc"] = round(v / 1e8)
-                        no += 1
+                        out["oc"] = round(v / 1e8)
                         break
         except DartLimit as e:
-            log(f"  [한도] {e} 영업현금흐름은 지금까지 받은 값만 저장합니다.")
-    log(f"  영업현금흐름 {no}종목")
-    # 실패한 종목은 이전 값 유지
-    kept = 0
-    for c, v in old.items():
-        if c not in res:
-            res[c] = v
-            kept += 1
-    if not res:
+            if not limit_hit.is_set():
+                log(f"  [한도] {e} 지금까지 받은 값만 저장합니다.")
+            limit_hit.set()
+            return None
+        return c, out, failed
+
+    todo = [c for c in due if c in res]
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        for r in ex.map(work, todo):
+            if r is None:
+                continue
+            c, out, failed = r
+            if not failed:
+                for k in ("dps", "po"):
+                    if k not in out:
+                        res[c].pop(k, None)  # 배당 자료가 없어졌으면 지움(영업현금흐름은 이전 값 유지)
+            res[c].update(out)
+            if "dps" in out:
+                stats["div"] += 1
+            if "oc" in out:
+                stats["ocf"] += 1
+            if failed:
+                stats["err"] += 1
+            else:
+                res[c]["ck"] = today.isoformat()
+                stats["done"] += 1
+            done += 1
+            if done % 300 == 0:
+                log(f"  ... {done}/{len(todo)}종목 처리")
+    left = len(todo) - done
+    log(f"  배당 자료 {stats['div']}종목, 영업현금흐름 {stats['ocf']}종목 (확인 완료 {stats['done']}, 오류 {stats['err']}, 시간·한도로 남은 종목 {left})")
+    if time.time() > deadline and left:
+        log(f"  [시간 제한] {budget_min}분이 지나 남은 {left}종목은 다음 실행에서 이어서 받습니다.")
+    if not any("fy" in v for v in res.values()):
         raise RuntimeError("재무 확장 자료를 한 종목도 받지 못했습니다. 기존 파일을 유지합니다.")
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"asof": dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M"), "stocks": res}, f, ensure_ascii=False, separators=(",", ":"))
+        json.dump({"v": 2, "asof": dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M"), "stocks": res}, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp, out_path)
-    log(f"fundamental.json 저장: {len(res)}종목 (이전 값 유지 {kept})")
+    log(f"fundamental.json 저장: {len(res)}종목")
     return True
 
 
@@ -1023,7 +1121,8 @@ def main(argv=None):
     ap.add_argument("--days", type=int, default=250, help="가져올 거래일 수 (점수 계산에 최소 70, 가상투자 재생에는 많을수록 좋음)")
     ap.add_argument("--top-kospi", type=int, default=1000)
     ap.add_argument("--top-kosdaq", type=int, default=2000)
-    ap.add_argument("--top-etf", type=int, default=5000)
+    ap.add_argument("--top-etf", type=int, default=300, help="거래대금 상위 ETF 개수(보유·관심 종목은 별도로 포함)")
+    ap.add_argument("--min-tv", type=float, default=1.0, help="20일 평균 거래대금(억원)이 이보다 작은 주식은 market.csv에서 뺍니다. 관심종목(watchlist.txt)은 예외. 0이면 끔")
     ap.add_argument("--pause", type=float, default=0.35, help="호출 간 대기(초)")
     ap.add_argument("--skip-market", action="store_true")
     ap.add_argument("--skip-macro", action="store_true")
@@ -1057,6 +1156,16 @@ def main(argv=None):
                 ok += 1
             except Exception as e2:  # noqa: BLE001
                 log(f"[시장 데이터 실패] {e2}")
+        if os.path.exists(out):
+            try:
+                wl2 = []
+                try:
+                    wl2 = [c for c, _n in read_watchlist(os.path.join(a.out, "watchlist.txt")) if c]
+                except Exception:  # noqa: BLE001
+                    pass
+                slim_market(out, a.min_tv, keep_codes=wl2)
+            except Exception as e:  # noqa: BLE001
+                log(f"[파일 줄이기 실패] {e}")
     if not a.skip_macro:
         log("== 매크로 ==")
         try:
