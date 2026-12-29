@@ -14,8 +14,7 @@
 <link rel="icon" type="image/png" href="icons/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700&display=swap">
-<style>
-/* 레이아웃: 모바일 우선 단일 컬럼(최대 560px), 상단 고정 헤더 + 하단 탭바. 한국 증시 관례에 맞춰 상승=빨강, 하락=파랑 */
+<style>/* 레이아웃: 모바일 우선 단일 컬럼(최대 560px), 상단 고정 헤더 + 하단 탭바. 한국 증시 관례에 맞춰 상승=빨강, 하락=파랑 */
 :root{
   --bg:#f3f5f8;--card:#ffffff;--ink:#14202b;--ink2:#4f5d6b;--mute:#8492a0;--line:#e2e7ed;
   --accent:#0b7a75;--accent-ink:#ffffff;--accent-soft:#e0f3f1;
@@ -187,6 +186,18 @@ select.in{appearance:auto}
 .evr{border-top:1px solid var(--line)}
 .card>.evr:first-of-type,.card>.evr:first-child{border-top:0}
 
+.c-ma{fill:none;stroke-width:1.1}
+.chart .c-lb{font-size:8.5px;fill:var(--ink2)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 6px}
+.chip.tg{border:1px solid var(--line);background:transparent;color:var(--mute);cursor:pointer;font-size:12px;padding:4px 9px}
+.chip.tg i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
+.chip.tg[aria-pressed="true"]{color:var(--ink);border-color:var(--ink2);background:color-mix(in srgb,var(--mute) 12%,transparent)}
+.fc{margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
+.fc-h{font-weight:700;font-size:14px;margin-bottom:6px}
+.fr{display:grid;grid-template-columns:78px 1fr auto;gap:8px;align-items:center;width:100%;text-align:left;border:1px solid transparent;background:transparent;border-radius:10px;padding:7px 8px;font-size:13px;color:var(--ink)}
+.fr.on{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 8%,transparent)}
+.fr small{font-size:12px}
+.fc-n{font-size:12px;color:var(--mute);margin:8px 0 0}
 </style>
 </head>
 <body>
@@ -1555,27 +1566,100 @@ var _FD = FD;
   }
 
   /* ---------- 상세 시트 ---------- */
-  function chartSVG(st, t, days) {
-    const ind = FD_.getInd(st), s = Math.max(0, t - days + 1), n = t - s + 1;
-    const W = 340, H = 150, FH = 46, GAP = 8, padB = 12;
-    const cl = st.c.slice(s, t + 1), m20 = ind.ma20.slice(s, t + 1), m60 = ind.ma60.slice(s, t + 1);
-    const vals = cl.concat(m20.filter((x) => x != null), m60.filter((x) => x != null));
-    const lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
-    const x = (i) => 2 + (W - 4) * (i / (n - 1)), y = (v) => 8 + (H - 8 - padB) * (1 - (v - lo) / (hi - lo || 1));
+  /* ---------- 종목 차트(증권앱 형태) + 변동성 기반 가격 범위 ---------- */
+  const CH_MA = [[5, '#e0528a'], [20, '#d28a00'], [60, '#8a63d2'], [120, '#2f8f6f']];
+  const CH_RANGE = [[20, '1개월'], [60, '3개월'], [120, '6개월'], [250, '1년']];
+  const chState = () => (UI.ch || (UI.ch = { r: 120, ma: { 5: false, 20: true, 60: true, 120: false }, fl: true, fc: true, h: 20 }));
+  function maOf(st, n) {
+    st._ma = st._ma || {}; if (st._ma[n]) return st._ma[n];
+    const c = st.c, o = new Array(c.length).fill(null); let s = 0;
+    for (let i = 0; i < c.length; i++) { s += c[i]; if (i >= n) s -= c[i - n]; if (i >= n - 1) o[i] = s / n; }
+    return (st._ma[n] = o);
+  }
+  const ZQ = { 50: 0.6745, 80: 1.2816 };
+  function fcInfo(st, t, h) { // 최근 60거래일 일간 변동성으로 계산한 h거래일 뒤 가격 범위(방향 가정 없음)
+    const a = Math.max(1, t - 59); let m = 0, k = 0; const r = [];
+    for (let i = a; i <= t; i++) if (st.c[i - 1] > 0 && st.c[i] > 0) { r.push(Math.log(st.c[i] / st.c[i - 1])); }
+    r.forEach((x) => (m += x)); m = r.length ? m / r.length : 0;
+    let v = 0; r.forEach((x) => (v += (x - m) * (x - m))); const sd = r.length > 1 ? Math.sqrt(v / (r.length - 1)) : 0;
+    const px = st.c[t], sh = sd * Math.sqrt(h), q = (z) => [px * Math.exp(-z * sh), px * Math.exp(z * sh)];
+    // 이 종목의 과거 실제 h일 수익률 10~90% 구간(겹치는 기간 포함)
+    const hs = []; for (let i = h; i <= t; i++) if (st.c[i - h] > 0) hs.push(st.c[i] / st.c[i - h] - 1);
+    hs.sort((x, y) => x - y);
+    const pick = (p) => hs[Math.min(hs.length - 1, Math.max(0, Math.round(p * (hs.length - 1))))];
+    return { sd, px, b50: q(ZQ[50]), b80: q(ZQ[80]), hist: hs.length >= 40 ? { lo: pick(0.1), hi: pick(0.9), n: hs.length } : null };
+  }
+  function chartSVG(st, t) {
+    const C = chState(), days = C.r, s = Math.max(0, t - days + 1), n = t - s + 1;
+    const W = 340, padL = 2, padR = 44, PW = W - padL - padR, top = 8, H = 168, VT = top + H + 8, VH = 34, FT = VT + VH + 8, FH = C.fl ? 34 : 0;
+    const bottom = FT + FH + (C.fl ? 0 : -8) + 16;
+    const fc = C.fc ? fcInfo(st, t, C.h) : null, hw = fc ? PW * 0.74 : PW, fw = PW - hw;
+    const x = (i) => padL + hw * (n > 1 ? i / (n - 1) : 0), xf = (k) => padL + hw + fw * (k / C.h);
+    const cl = st.c.slice(s, t + 1);
+    const mas = CH_MA.filter(([k]) => C.ma[k]).map(([k, col]) => [k, col, maOf(st, k).slice(s, t + 1)]);
+    let vals = cl.slice(); mas.forEach(([, , a]) => a.forEach((v) => v != null && vals.push(v)));
+    if (fc) vals = vals.concat(fc.b80);
+    let lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals); const pad = (hi - lo) * 0.06 || hi * 0.02; lo -= pad; hi += pad;
+    const y = (v) => top + H * (1 - (v - lo) / (hi - lo || 1));
     const path = (a) => { let d = '', on = false; a.forEach((v, i) => { if (v == null) return; d += (on ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1); on = true; }); return d; };
-    const fl = [], mx = [];
-    for (let i = s; i <= t; i++) fl.push(st.f[i] + st.i[i]);
-    const ma = Math.max.apply(null, fl.map(Math.abs)) || 1, fy0 = H + GAP + FH / 2, bw = Math.max(1.2, (W - 4) / n - 1);
-    let bars = '';
-    fl.forEach((v, i) => { const hh = (Math.abs(v) / ma) * (FH / 2 - 1); bars += `<rect class="${v >= 0 ? 'c-fup' : 'c-fdn'}" x="${(x(i) - bw / 2).toFixed(1)}" y="${(v >= 0 ? fy0 - hh : fy0).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0.5, hh).toFixed(1)}" rx="1"/>`; });
-    UI.cd = { st, s, n, W, fl };
-    return `<svg class="chart" id="chart" viewBox="0 0 ${W} ${H + GAP + FH + 12}" role="img" aria-label="${esc(st.name)} 최근 ${n}거래일 종가와 이동평균, 수급 차트">
-      <line class="c-grid" x1="0" x2="${W}" y1="${y(hi)}" y2="${y(hi)}"/><line class="c-grid" x1="0" x2="${W}" y1="${y(lo)}" y2="${y(lo)}"/>
-      <path class="c-m60" d="${path(m60)}"/><path class="c-m20" d="${path(m20)}"/><path class="c-px" d="${path(cl)}"/>
-      <text x="3" y="${y(hi) - 2}">${fn(hi)}</text><text x="3" y="${y(lo) + 9}">${fn(lo)}</text>
-      <line class="c-grid" x1="0" x2="${W}" y1="${fy0}" y2="${fy0}"/>${bars}
-      <text x="3" y="${H + GAP + FH + 10}">${st.d[s].slice(5)}</text><text x="${W - 3}" y="${H + GAP + FH + 10}" text-anchor="end">${st.d[t].slice(5)}</text>
-      <line id="xh" class="c-xh" x1="0" x2="0" y1="4" y2="${H + GAP + FH}" style="display:none"/></svg>`;
+    const up = cl[cl.length - 1] >= cl[0], col = up ? 'var(--up)' : 'var(--dn)';
+    let g = '';
+    for (let k = 0; k <= 4; k++) { const v = lo + ((hi - lo) * k) / 4, yy = y(v); g += `<line class="c-grid" x1="${padL}" x2="${W - padR}" y1="${yy.toFixed(1)}" y2="${yy.toFixed(1)}"/><text x="${W - 2}" y="${(yy + 3).toFixed(1)}" text-anchor="end">${fn(Math.round(v))}</text>`; }
+    // 월 구분선·날짜
+    let xl = '', lastM = '', lastX = -99;
+    for (let i = 0; i < n; i++) {
+      const m = st.d[s + i].slice(0, 7); if (m === lastM) continue; lastM = m;
+      if (i > 0 && i < n - 4) xl += `<line class="c-grid" x1="${x(i).toFixed(1)}" x2="${x(i).toFixed(1)}" y1="${top}" y2="${top + H}" opacity=".5"/>`;
+      if (i > 0 && i < n - 6 && x(i) - lastX >= 30 && x(i) < padL + hw - 14) { xl += `<text x="${(x(i) + 2).toFixed(1)}" y="${bottom - 3}">${m.slice(5, 7) === '01' || n > 130 && lastX < 0 ? m.slice(2, 4) + '.' + m.slice(5, 7) : +m.slice(5, 7) + '월'}</text>`; lastX = x(i); }
+    }
+    // 거래량
+    let vm = 1; for (let i = s; i <= t; i++) vm = Math.max(vm, st.v[i]);
+    const bw = Math.max(1, hw / n - 0.8); let vb = '';
+    for (let i = s; i <= t; i++) { const hh = Math.max(0.5, (st.v[i] / vm) * (VH - 2)), upd = i === 0 || st.c[i] >= st.c[i - 1]; vb += `<rect class="${upd ? 'c-fup' : 'c-fdn'}" opacity=".7" x="${(x(i - s) - bw / 2).toFixed(1)}" y="${(VT + VH - hh).toFixed(1)}" width="${bw.toFixed(1)}" height="${hh.toFixed(1)}"/>`; }
+    // 수급
+    const fl = []; for (let i = s; i <= t; i++) fl.push(st.f[i] + st.i[i]);
+    let fb = ''; if (C.fl) { const ma = Math.max.apply(null, fl.map(Math.abs)) || 1, f0 = FT + FH / 2; fb = `<line class="c-grid" x1="${padL}" x2="${W - padR}" y1="${f0}" y2="${f0}"/>`; fl.forEach((v, i) => { const hh = (Math.abs(v) / ma) * (FH / 2 - 1); fb += `<rect class="${v >= 0 ? 'c-fup' : 'c-fdn'}" x="${(x(i) - bw / 2).toFixed(1)}" y="${(v >= 0 ? f0 - hh : f0).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0.5, hh).toFixed(1)}"/>`; }); fb += `<text x="${W - 2}" y="${f0 + 3}" text-anchor="end">수급</text>`; }
+    // 최고/최저 표시
+    let mx = 0, mn = 0; cl.forEach((v, i) => { if (v > cl[mx]) mx = i; if (v < cl[mn]) mn = i; });
+    const lab = (i, v, up2) => { const anc = x(i) > W * 0.6 ? 'end' : 'start', dx = anc === 'end' ? -3 : 3; return `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="2" fill="var(--ink2)"/><text class="c-lb" x="${(x(i) + dx).toFixed(1)}" y="${(y(v) + (up2 ? -4 : 11)).toFixed(1)}" text-anchor="${anc}">${fn(v)}</text>`; };
+    const last = cl[cl.length - 1], ly = y(last);
+    let fan = '';
+    if (fc) {
+      const p = (b, z) => `${xf(C.h).toFixed(1)} ${y(b).toFixed(1)}`;
+      const poly = (b) => `M${x(n - 1).toFixed(1)} ${y(last).toFixed(1)}L${xf(C.h).toFixed(1)} ${y(b[1]).toFixed(1)}L${xf(C.h).toFixed(1)} ${y(b[0]).toFixed(1)}Z`;
+      fan = `<line class="c-xh" x1="${x(n - 1).toFixed(1)}" x2="${x(n - 1).toFixed(1)}" y1="${top}" y2="${top + H}"/>
+        <path d="${poly(fc.b80)}" fill="var(--accent)" opacity=".13"/><path d="${poly(fc.b50)}" fill="var(--accent)" opacity=".24"/>
+        <line x1="${x(n - 1).toFixed(1)}" x2="${xf(C.h).toFixed(1)}" y1="${ly.toFixed(1)}" y2="${ly.toFixed(1)}" stroke="var(--accent)" stroke-dasharray="4 3" stroke-width="1.2"/>
+        <text class="c-lb" x="${(x(n - 1) + 3).toFixed(1)}" y="${top + H - 3}" style="fill:var(--accent)">${C.h}거래일 뒤 범위</text>
+        <text class="c-lb" x="${(W - padR - 2).toFixed(1)}" y="${Math.max(top + 9, y(fc.b80[1]) - 3).toFixed(1)}" text-anchor="end" style="fill:var(--accent)">${fn(Math.round(fc.b80[1]))}</text>
+        <text class="c-lb" x="${(W - padR - 2).toFixed(1)}" y="${Math.min(top + H - 14, y(fc.b80[0]) + 10).toFixed(1)}" text-anchor="end" style="fill:var(--accent)">${fn(Math.round(fc.b80[0]))}</text>`;
+    }
+    UI.cd = { st, t, s, n, W, padL, hw, fl, mas: mas.map(([k]) => k) };
+    return `<svg class="chart" id="chart" viewBox="0 0 ${W} ${bottom}" role="img" aria-label="${esc(st.name)} 최근 ${n}거래일 주가 차트">
+      <defs><linearGradient id="chg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".28"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>
+      ${g}${xl}
+      <path d="${path(cl)}L${x(n - 1).toFixed(1)} ${top + H}L${x(0).toFixed(1)} ${top + H}Z" fill="url(#chg)"/>
+      ${mas.map(([k, c2, a]) => `<path class="c-ma" stroke="${c2}" d="${path(a)}"/>`).join('')}
+      <path class="c-px" style="stroke:${col}" d="${path(cl)}"/>${fan}
+      ${lab(mx, cl[mx], true)}${mn !== mx ? lab(mn, cl[mn], false) : ''}
+      <line x1="${padL}" x2="${W - padR}" y1="${ly.toFixed(1)}" y2="${ly.toFixed(1)}" stroke="${col}" stroke-width=".8" stroke-dasharray="2 2"/>
+      <rect x="${W - padR + 1}" y="${(ly - 7).toFixed(1)}" width="${padR - 2}" height="14" rx="3" fill="${col}"/><text x="${W - padR / 2}" y="${(ly + 3).toFixed(1)}" text-anchor="middle" style="fill:#fff;font-weight:700">${fn(last)}</text>
+      <text x="${padL + 1}" y="${VT + 8}">거래량</text>${vb}${fb}
+      <line id="xh" class="c-xh" x1="0" x2="0" y1="${top}" y2="${FT + FH}" style="display:none"/></svg>`;
+  }
+  function chartCard(st, t) {
+    const C = chState(), px = st.c[t];
+    const bt = (k, v, on, l) => `<button data-act="ch-set" data-k="${k}" data-v="${v}" aria-pressed="${on}">${l}</button>`;
+    let h = `<div class="seg" role="group" aria-label="기간">${CH_RANGE.filter(([d]) => d <= st.c.length + 20).map(([d, l]) => bt('r', d, C.r === d, l)).join('')}</div>
+      <div class="chips" role="group" aria-label="차트 표시">${CH_MA.map(([k, c2]) => `<button class="chip tg" data-act="ch-set" data-k="ma" data-v="${k}" aria-pressed="${!!C.ma[k]}"><i style="background:${c2}"></i>${k}일선</button>`).join('')}<button class="chip tg" data-act="ch-set" data-k="fl" data-v="1" aria-pressed="${C.fl}">수급</button><button class="chip tg" data-act="ch-set" data-k="fc" data-v="1" aria-pressed="${C.fc}">가격 범위</button></div>
+      ${chartSVG(st, t)}<div class="rd num" id="chart-read">차트를 터치하면 일별 값이 표시됩니다.</div>`;
+    if (C.fc) {
+      const rows = [5, 20, 60].map((hh) => { const f = fcInfo(st, t, hh), pc = (v) => fpct((v / px - 1) * 100, 1); return `<button class="fr ${hh === C.h ? 'on' : ''}" data-act="ch-set" data-k="h" data-v="${hh}"><span>${hh}거래일 뒤</span><b class="num">${fn(Math.round(f.b80[0]))} ~ ${fn(Math.round(f.b80[1]))}</b><small class="num mute">${pc(f.b80[0])} ~ ${pc(f.b80[1])}</small></button>`; }).join('');
+      const f = fcInfo(st, t, C.h);
+      h += `<div class="fc"><div class="fc-h">가격 범위 <small class="mute">${C.h}거래일 뒤 · 80% 확률 범위(진한 부분 50%)</small></div>${rows}
+        <p class="fc-n">최근 60거래일 하루 변동폭(${(f.sd * 100).toFixed(1)}%)으로 계산한 <b>범위</b>입니다. 오를지 내릴지는 예측하지 않으며, 변동성이 큰 종목일수록 범위가 넓어집니다.${f.hist ? ` 참고로 이 종목의 과거 ${C.h}일 수익률은 10~90% 구간이 ${fpct(f.hist.lo * 100, 1)} ~ ${fpct(f.hist.hi * 100, 1)}였습니다(표본 ${f.hist.n}개, 기간이 겹쳐 실제보다 많아 보임).` : ''} 실제 가격은 범위를 벗어날 수 있고(20%), 데이터는 최근 1년뿐입니다. 투자 권유가 아닙니다.</p></div>`;
+    }
+    return h;
   }
   function sheetStock(code, date) {
     const st = G.byCode[code];
@@ -1603,8 +1687,7 @@ var _FD = FD;
       <div class="row wrap" style="margin-top:10px">${chipSig(sg)}${FD_.tags(sc).map((x) => `<span class="chip tag">${esc(x)}</span>`).join('')}</div></div>
       <div class="card"><h2>전략 의견</h2>${sg.reasons.map((r) => `<p style="margin:0 0 6px;font-size:14px">${esc(r)}</p>`).join('')}
       <div style="margin-top:8px">${ref.map(([k, v]) => `<div class="row" style="justify-content:space-between;font-size:13px;padding:3px 0"><span class="ink2">${k}</span><b class="num">${fn(v)}</b></div>`).join('')}</div></div>
-      <div class="card"><h2>최근 ${Math.min(90, t + 1)}거래일<small>종가 · 외인+기관 순매수</small></h2>${chartSVG(st, t, 90)}<div class="rd num" id="chart-read">차트를 터치하면 일별 값이 표시됩니다.</div>
-      <div class="lg"><span><i style="background:var(--ink)"></i>종가</span><span><i style="background:#d28a00"></i>20일선</span><span><i style="background:#8a63d2"></i>60일선</span><span><i style="background:var(--up)"></i>순매수</span><span><i style="background:var(--dn)"></i>순매도</span></div></div>
+      <div class="card" id="chart-card"><h2>주가 차트<small>종가 · 거래량 · 이동평균</small></h2>${chartCard(st, t)}</div>
       <div class="card"><h2>점수 구성<small>가중치 반영</small></h2>${PART.map(([k, l]) => `<div class="part"><span>${l} <small class="mute">${((S.W[k] / wsum) * 100).toFixed(0)}%</small></span><div class="bar"><i style="width:${sc.parts[k]}%;background:${sc.parts[k] >= 70 ? 'var(--s-hi)' : sc.parts[k] >= 50 ? 'var(--s-mid)' : 'var(--s-lo)'}"></i></div><b class="num">${sc.parts[k].toFixed(0)}</b></div><div class="expl">${esc(expl[k])}</div>`).join('')}</div>`;
     h += valCard(code, sc) + fundCard(code, sc);
     if (held) h += `<div class="card"><h2>내 포지션</h2><div class="tiles"><div class="tile"><div class="k">수량 · 평단</div><div class="v num" style="font-size:15px">${fn(pos.qty)}주 · ${fn(pos.avg)}</div></div><div class="tile"><div class="k">평가손익</div><div class="v num ${cls(pnlPct)}" style="font-size:15px">${fpct(pnlPct)}</div><div class="s num ${cls(pnlPct)}">${fsign((m.px - pos.avg) * pos.qty)}원</div></div></div></div>`;
@@ -1964,6 +2047,11 @@ function fundCard(code, sc) {
 const FIN_NA_RE = /금융|은행|보험|증권|캐피탈|카드|지주/;
 
 Object.assign(EXT_ACT, {
+  'ch-set': (el, d) => {
+    const C = chState(), k = d.k, v = +d.v;
+    if (k === 'r') C.r = v; else if (k === 'ma') C.ma[v] = !C.ma[v]; else if (k === 'fl') C.fl = !C.fl; else if (k === 'fc') C.fc = !C.fc; else if (k === 'h') { C.h = v; C.fc = true; }
+    const c = $('#chart-card'); if (c && UI.cd) c.innerHTML = `<h2>주가 차트<small>종가 · 거래량 · 이동평균</small></h2>${chartCard(UI.cd.st, UI.cd.t)}`;
+  },
   'div-more': () => { UI.divN = UI.divN === 10 ? 3 : 10; rerender(); },
   'wl-add': () => { // 먼저 조회(상세 화면) → 그 안에서 관심종목에 추가
     let code = UI.pick.wl; const q = vOf('wl-q');
@@ -2463,11 +2551,11 @@ function allSugg(an) {
   });
   document.addEventListener('pointermove', (e) => {
     const svg = e.target.closest && e.target.closest('#chart'); if (!svg || !UI.cd) return;
-    const r = svg.getBoundingClientRect(), { st, s, n, W, fl } = UI.cd;
-    const i = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - r.left) / r.width * W - 2) / (W - 4) * (n - 1))));
-    const xx = 2 + (W - 4) * (i / (n - 1)), xh = $('#xh'); xh.setAttribute('x1', xx); xh.setAttribute('x2', xx); xh.style.display = '';
-    const g = s + i;
-    $('#chart-read').innerHTML = `${st.d[g]} · 종가 <b>${fn(st.c[g])}</b> · 순매수 <span class="${cls(fl[i])}">${fsign(fl[i], 0)}억</span> (외인 ${fsign(st.f[g], 0)} / 기관 ${fsign(st.i[g], 0)})`;
+    const r = svg.getBoundingClientRect(), { st, s, n, W, padL, hw, fl, mas } = UI.cd;
+    const i = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - r.left) / r.width * W - padL) / hw * (n - 1))));
+    const xx = padL + hw * (n > 1 ? i / (n - 1) : 0), xh = $('#xh'); xh.setAttribute('x1', xx); xh.setAttribute('x2', xx); xh.style.display = '';
+    const g = s + i, pc = g > 0 && st.c[g - 1] > 0 ? (st.c[g] / st.c[g - 1] - 1) * 100 : null;
+    $('#chart-read').innerHTML = `${st.d[g]} · <b>${fn(st.c[g])}</b>${pc != null ? ` <span class="${cls(pc)}">${fpct(pc, 2)}</span>` : ''} · 거래량 ${fn(st.v[g])} · 순매수 <span class="${cls(fl[i])}">${fsign(fl[i], 0)}억</span>${mas.map((k) => { const v = maOf(st, k)[g]; return v != null ? ` · ${k}일 ${fn(Math.round(v))}` : ''; }).join('')}`;
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
 
