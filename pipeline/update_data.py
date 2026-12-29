@@ -1066,6 +1066,93 @@ def event_kind(name):
     return None, None
 
 
+def parse_deposit_html(html):
+    """네이버 증시자금동향 표 → [(YYYY-MM-DD, 고객예탁금(억원), 신용잔고(억원)), ...]
+    머리글(고객예탁금·신용잔고)의 위치를 colspan까지 계산해 찾고, 못 찾으면 추측하지 않고 빈 목록을 돌려줍니다."""
+    import re
+    def cells(tr, tags="th|td"):
+        out = []
+        for m in re.finditer(r"<(%s)([^>]*)>(.*?)</\1>" % tags, tr, re.S | re.I):
+            cs = re.search(r"colspan\s*=\s*[\"']?(\d+)", m.group(2), re.I)
+            txt = re.sub(r"<[^>]+>", "", m.group(3)).replace("&nbsp;", " ").strip()
+            out.append((txt, int(cs.group(1)) if cs else 1))
+        return out
+    trs = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I)
+    dep_i = cr_i = None
+    rows = []
+    for tr in trs:
+        cs = cells(tr)
+        if not cs:
+            continue
+        txts = [c[0] for c in cs]
+        if dep_i is None and any("고객예탁금" in t for t in txts) and any("신용" in t for t in txts):
+            pos = 0
+            for t, span in cs:
+                if "고객예탁금" in t and dep_i is None:
+                    dep_i = pos
+                if "신용" in t and cr_i is None:
+                    cr_i = pos
+                pos += span
+            continue
+        m = re.match(r"^(\d{2,4})[.\-/](\d{2})[.\-/](\d{2})$", txts[0])
+        if not m or dep_i is None:
+            continue
+        y = int(m.group(1)); y = y + 2000 if y < 100 else y
+        nums = []
+        for t, span in cs:
+            v = re.sub(r"[,\s]", "", t)
+            try:
+                nums.append(float(v))
+            except ValueError:
+                nums.append(None)
+        try:
+            dep, cr = nums[dep_i], nums[cr_i] if cr_i is not None else None
+        except IndexError:
+            continue
+        if dep is None or not (1e4 <= dep <= 1e7):
+            continue  # 억원 단위로 1조~1000조 범위를 벗어나면 잘못 읽은 것으로 보고 버림
+        rows.append((f"{y:04d}-{m.group(2)}-{m.group(3)}", dep, cr if cr and cr > 0 else None))
+    return rows
+
+
+def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None):
+    """투자자예탁금·신용잔고(억원) 일별 자료를 deposit.json에 저장. 처음에는 길게, 이후에는 최근 페이지만 받아 합칩니다."""
+    get_bytes = get_bytes or http_bytes
+    old = []
+    try:
+        with open(out_path, encoding="utf-8") as f:
+            old = json.load(f).get("rows", [])
+    except Exception:  # noqa: BLE001
+        pass
+    pages = pages or (3 if len(old) >= 200 else 30)
+    got = {}
+    for pg in range(1, pages + 1):
+        raw = retry(lambda pg=pg: get_bytes(f"https://finance.naver.com/sise/sise_deposit.naver?page={pg}"), what="예탁금")
+        try:
+            html = raw.decode("euc-kr", "replace")
+        except Exception:  # noqa: BLE001
+            html = raw.decode("utf-8", "replace")
+        rows = parse_deposit_html(html)
+        if not rows:
+            if pg == 1:
+                raise RuntimeError("예탁금 표를 읽지 못했습니다(페이지 형식이 바뀌었을 수 있음). 기존 파일을 유지합니다.")
+            break
+        for d, dep, cr in rows:
+            got[d] = [d, dep, cr]
+        time.sleep(pause)
+    merged = {r[0]: r for r in old}
+    merged.update(got)
+    rows = [merged[k] for k in sorted(merged)][-400:]
+    if len(rows) < 2:
+        raise RuntimeError("예탁금 자료가 너무 적습니다.")
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"asof": rows[-1][0], "unit": "억원", "rows": rows}, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, out_path)
+    log(f"deposit.json 저장: {len(rows)}일, 최근 {rows[-1][0]} 예탁금 {rows[-1][1]:,.0f}억원")
+
+
 def fetch_events(out_path, key, days=30, max_pages=15, pause=0.2, get_text=None):
     import urllib.parse
     get_text = get_text or http_get
@@ -1130,6 +1217,7 @@ def main(argv=None):
     ap.add_argument("--skip-dart", action="store_true")
     ap.add_argument("--skip-val", action="store_true")
     ap.add_argument("--skip-events", action="store_true")
+    ap.add_argument("--skip-deposit", action="store_true")
     a = ap.parse_args(argv)
     ok = 0
     if not a.skip_market:
@@ -1173,6 +1261,12 @@ def main(argv=None):
             ok += 1
         except Exception as e:  # noqa: BLE001
             log(f"[매크로 실패] {e}")
+    if not a.skip_deposit:
+        log("== 투자자예탁금·신용잔고 ==")
+        try:
+            fetch_deposit(os.path.join(a.out, "deposit.json"))
+        except Exception as e:  # noqa: BLE001
+            log(f"[예탁금 실패] {e}")
     if not a.skip_news:
         log("== 뉴스 ==")
         try:
