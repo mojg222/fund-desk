@@ -1151,8 +1151,55 @@ def _deposit_debug(path, note, raw=None):
         pass
 
 
-def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None):
-    """투자자예탁금·신용잔고(억원) 일별 자료를 deposit.json에 저장. 처음에는 길게, 이후에는 최근 페이지만 받아 합칩니다."""
+def parse_freesis(txt):
+    """금융투자협회 FreeSIS 응답(JSON)에서 (날짜, 예탁금 억원, 신용잔고 억원|None) 목록을 뽑습니다. 단위는 백만원으로 보고 억원으로 환산."""
+    d = json.loads(txt)
+    recs = None
+    for k, v in d.items():
+        if isinstance(v, list) and v and isinstance(v[0], dict):
+            recs = v
+            break
+    rows = []
+    for r in recs or []:
+        ds = str(r.get("TMPV1") or r.get("tmpV1") or "")
+        if len(ds) != 8 or not ds.isdigit():
+            continue
+        def num(key):
+            try:
+                return float(str(r.get(key)).replace(",", ""))
+            except (TypeError, ValueError):
+                return None
+        dep = num("TMPV2")
+        if dep is None:
+            continue
+        dep = dep / 100.0  # 백만원 -> 억원
+        if not (1e4 <= dep <= 1e7):
+            continue
+        rows.append((f"{ds[:4]}-{ds[4:6]}-{ds[6:]}", dep, None))
+    return rows
+
+
+def _freesis(days, post=None):
+    def _post(url, body):
+        req = urllib.request.Request(url, data=body.encode("utf-8"), headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            "Content-Type": "application/json; charset=UTF-8", "Accept": "application/json, text/plain, */*",
+            "Referer": "https://freesis.kofia.or.kr/stat/FreeSIS.do?parentDivId=MSIS10000000000000&serviceId=STATSCU0100000070",
+            "Origin": "https://freesis.kofia.or.kr", "X-Requested-With": "XMLHttpRequest"})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return r.read().decode("utf-8", "replace")
+    post = post or _post
+    end = dt.datetime.now(KST).date()
+    bgn = end - dt.timedelta(days=days)
+    body = json.dumps({"dmSearch": {"tmpV40": "1000000", "tmpV41": "1", "tmpV1": "D", "tmpV45": bgn.strftime("%Y%m%d"),
+                                    "tmpV46": end.strftime("%Y%m%d"), "OBJ_NM": "STATSCU0100000070"}})
+    txt = post("https://freesis.kofia.or.kr/meta/getMetaDataList.do", body)
+    return txt, parse_freesis(txt)
+
+
+def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None, post=None):
+    """투자자예탁금·신용잔고(억원) 일별 자료를 deposit.json에 저장. 네이버 -> 금융투자협회(FreeSIS) 순서로 시도하고,
+    모두 실패하면 받은 내용의 일부를 data/deposit_debug.txt에 남깁니다."""
     def _web(url):  # 일반 브라우저처럼 접속(일부 사이트는 기본 접속 표시를 거절함)
         req = urllib.request.Request(url, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -1169,7 +1216,10 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None):
         pass
     pages = pages or (3 if len(old) >= 200 else 30)
     got = {}
+    notes = []
+    # 1) 네이버
     base = None
+    nav_fail = None
     for pg in range(1, pages + 1):
         raw = None
         rows = []
@@ -1177,13 +1227,13 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None):
         for b in ([base] if base else ["https://finance.naver.com/sise/sise_deposit.naver", "https://finance.naver.com/sise/sise_deposit.nhn"]):
             try:
                 raw = None
-                for k in range(3):
+                for k in range(2):
                     try:
                         raw = get_bytes(f"{b}?page={pg}")
                         break
                     except Exception as e:  # noqa: BLE001
                         last_err = e
-                        log(f"  예탁금 {pg}페이지 시도 {k + 1} 실패: {e}")
+                        log(f"  예탁금(네이버) {pg}페이지 시도 {k + 1} 실패: {e}")
                         time.sleep(0.5 * (k + 1))
                 if raw is None:
                     continue
@@ -1199,13 +1249,34 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None):
                 last_err = e
         if not rows:
             if pg == 1:
-                _deposit_debug(dbg, f"1페이지 실패. 마지막 오류: {last_err!r}", raw)
-                raise RuntimeError(f"예탁금 표를 읽지 못했습니다({last_err or '표 형식 불일치'}). data/deposit_debug.txt 참고.")
+                nav_fail = (last_err, raw)
             break
         for d, dep, cr in rows:
             got[d] = [d, dep, cr]
         time.sleep(pause)
+    # 2) 금융투자협회 FreeSIS
+    if not got:
+        log("  네이버에서 예탁금 표를 읽지 못해 금융투자협회(FreeSIS)로 시도합니다.")
+        notes.append(f"[네이버] 실패. 마지막 오류: {nav_fail[0]!r}" if nav_fail else "[네이버] 실패")
+        txt = None
+        try:
+            txt, rows = _freesis(520 if len(old) < 200 else 30, post)
+            if rows:
+                for d, dep, cr in rows:
+                    got[d] = [d, dep, cr]
+                log(f"  FreeSIS {len(rows)}일 수신")
+            else:
+                notes.append("[FreeSIS] 응답은 받았으나 읽을 수 있는 행이 없음. 응답 앞부분: " + (txt or "")[:1200])
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"[FreeSIS] 실패: {e!r}" + (" 응답 앞부분: " + txt[:1200] if txt else ""))
+    if not got:
+        raw = nav_fail[1] if nav_fail else None
+        _deposit_debug(dbg, "\n".join(notes), raw)
+        raise RuntimeError("예탁금 자료를 받지 못했습니다(네이버·FreeSIS 모두 실패). data/deposit_debug.txt 참고.")
     merged = {r[0]: r for r in old}
+    for k, v in got.items():
+        if v[2] is None and k in merged and merged[k][2] is not None:
+            v[2] = merged[k][2]
     merged.update(got)
     rows = [merged[k] for k in sorted(merged)][-400:]
     if len(rows) < 2:
