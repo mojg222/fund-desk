@@ -1,5 +1,9 @@
 [네이버] 실패. 마지막 오류: None
-[FreeSIS] 실패: JSONDecodeError('Expecting value: line 1 column 1 (char 0)')
+[FreeSIS] 실패: RuntimeError("FreeSIS 실패: JSONDecodeError('Expecting value: line 1 column 1 (char 0)')")
+  FreeSIS 변형0: HTTP 200 application/json;charset=UTF-8
+  FreeSIS 변형0 해석 실패(JSONDecodeError('Expecting value: line 1 column 1 (char 0)')). 응답 앞부분: ''
+  FreeSIS 변형1: HTTP 200 application/json;charset=UTF-8
+  FreeSIS 변형1 해석 실패(JSONDecodeError('Expecting value: line 1 column 1 (char 0)')). 응답 앞부분: ''
 받은 크기: 104917바이트
 th: ���吏� | 怨�媛�������湲� 湲���� | 利�媛� | �����⑹��怨� 湲���� | 利�媛� | 二쇱����������� 湲���� | 利�媛� | ��쇳�⑺�������� 湲���� | 利�媛� | 梨�沅���������� 湲���� | 利�媛�
 tr 개수: 2
