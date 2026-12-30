@@ -1179,22 +1179,55 @@ def parse_freesis(txt):
     return rows
 
 
-def _freesis(days, post=None):
-    def _post(url, body):
-        req = urllib.request.Request(url, data=body.encode("utf-8"), headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-            "Content-Type": "application/json; charset=UTF-8", "Accept": "application/json, text/plain, */*",
-            "Referer": "https://freesis.kofia.or.kr/stat/FreeSIS.do?parentDivId=MSIS10000000000000&serviceId=STATSCU0100000070",
-            "Origin": "https://freesis.kofia.or.kr", "X-Requested-With": "XMLHttpRequest"})
-        with urllib.request.urlopen(req, timeout=40) as r:
-            return r.read().decode("utf-8", "replace")
-    post = post or _post
+def _freesis(days, post=None, trace=None):
+    """FreeSIS에서 예탁금 받기. 요청 형태를 몇 가지로 바꿔 보고, 각 응답의 앞부분을 trace 목록에 남깁니다."""
+    trace = trace if trace is not None else []
+    def _post(url, body, variant):
+        h = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+             "Accept": "application/json, text/javascript, */*; q=0.01", "Accept-Language": "ko-KR,ko;q=0.9",
+             "Referer": "https://freesis.kofia.or.kr/stat/FreeSIS.do?parentDivId=MSIS10000000000000&serviceId=STATSCU0100000070",
+             "Origin": "https://freesis.kofia.or.kr"}
+        if variant == 0:
+            h["Content-Type"] = "application/json; charset=UTF-8"; h["X-Requested-With"] = "XMLHttpRequest"; data = body
+        else:
+            h["Content-Type"] = "application/json"; data = body
+        req = urllib.request.Request(url, data=data.encode("utf-8"), headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=40) as r:
+                trace.append(f"  FreeSIS 변형{variant}: HTTP {r.status} {r.headers.get('Content-Type')}")
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            body_txt = ""
+            try:
+                body_txt = e.read().decode("utf-8", "replace")[:600]
+            except Exception:  # noqa: BLE001
+                pass
+            trace.append(f"  FreeSIS 변형{variant}: HTTP {e.code} 본문: {body_txt!r}")
+            raise
     end = dt.datetime.now(KST).date()
     bgn = end - dt.timedelta(days=days)
-    body = json.dumps({"dmSearch": {"tmpV40": "1000000", "tmpV41": "1", "tmpV1": "D", "tmpV45": bgn.strftime("%Y%m%d"),
-                                    "tmpV46": end.strftime("%Y%m%d"), "OBJ_NM": "STATSCU0100000070"}})
-    txt = post("https://freesis.kofia.or.kr/meta/getMetaDataList.do", body)
-    return txt, parse_freesis(txt)
+    last = None
+    for variant in (0, 1):
+        for obj in ("STATSCU0100000070",):
+            body = json.dumps({"dmSearch": {"tmpV40": "1000000", "tmpV41": "1", "tmpV1": "D", "tmpV45": bgn.strftime("%Y%m%d"),
+                                            "tmpV46": end.strftime("%Y%m%d"), "OBJ_NM": obj}})
+            try:
+                txt = post("https://freesis.kofia.or.kr/meta/getMetaDataList.do", body) if post else _post("https://freesis.kofia.or.kr/meta/getMetaDataList.do", body, variant)
+            except Exception as e:  # noqa: BLE001
+                last = e
+                continue
+            try:
+                rows = parse_freesis(txt)
+            except Exception as e:  # noqa: BLE001
+                trace.append(f"  FreeSIS 변형{variant} 해석 실패({e!r}). 응답 앞부분: {txt[:500]!r}")
+                last = e
+                continue
+            if rows:
+                return txt, rows
+            trace.append(f"  FreeSIS 변형{variant}: 읽을 행 없음. 응답 앞부분: {txt[:500]!r}")
+    if last:
+        raise RuntimeError(f"FreeSIS 실패: {last!r}")
+    return "", []
 
 
 def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None, post=None):
@@ -1258,17 +1291,18 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None, post=None):
     if not got:
         log("  네이버에서 예탁금 표를 읽지 못해 금융투자협회(FreeSIS)로 시도합니다.")
         notes.append(f"[네이버] 실패. 마지막 오류: {nav_fail[0]!r}" if nav_fail else "[네이버] 실패")
-        txt = None
+        trace = []
         try:
-            txt, rows = _freesis(520 if len(old) < 200 else 30, post)
+            txt, rows = _freesis(520 if len(old) < 200 else 30, post, trace)
+            for d, dep, cr in rows:
+                got[d] = [d, dep, cr]
             if rows:
-                for d, dep, cr in rows:
-                    got[d] = [d, dep, cr]
                 log(f"  FreeSIS {len(rows)}일 수신")
-            else:
-                notes.append("[FreeSIS] 응답은 받았으나 읽을 수 있는 행이 없음. 응답 앞부분: " + (txt or "")[:1200])
         except Exception as e:  # noqa: BLE001
-            notes.append(f"[FreeSIS] 실패: {e!r}" + (" 응답 앞부분: " + txt[:1200] if txt else ""))
+            notes.append(f"[FreeSIS] 실패: {e!r}")
+        for t_ in trace:
+            log(t_)
+        notes.extend(trace)
     if not got:
         raw = nav_fail[1] if nav_fail else None
         _deposit_debug(dbg, "\n".join(notes), raw)
