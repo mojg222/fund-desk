@@ -1095,7 +1095,20 @@ def parse_deposit_html(html):
                 pos += span
             continue
         m = re.match(r"^(\d{2,4})[.\-/](\d{2})[.\-/](\d{2})$", txts[0])
-        if not m or dep_i is None:
+        if not m:
+            continue
+        if dep_i is None:  # 머리글을 못 찾은 경우: 값의 크기(예탁금 10조~1000조, 신용잔고는 그 다음 큰 값)로 판단
+            big = []
+            for t, _sp in cs[1:]:
+                try:
+                    v = float(re.sub(r"[,\s]", "", t))
+                except ValueError:
+                    continue
+                if 1e5 <= v <= 1e7:
+                    big.append(v)
+            if big:
+                y = int(m.group(1)); y = y + 2000 if y < 100 else y
+                rows.append((f"{y:04d}-{m.group(2)}-{m.group(3)}", big[0], big[1] if len(big) > 1 else None))
             continue
         y = int(m.group(1)); y = y + 2000 if y < 100 else y
         nums = []
@@ -1115,9 +1128,39 @@ def parse_deposit_html(html):
     return rows
 
 
+def _deposit_debug(path, note, raw=None):
+    """실패 원인을 파악할 수 있도록 받은 내용의 일부를 data/deposit_debug.txt에 남깁니다(성공하면 지움)."""
+    import re
+    try:
+        lines = [note]
+        if raw is not None:
+            try:
+                html = raw.decode("euc-kr", "replace")
+            except Exception:  # noqa: BLE001
+                html = raw.decode("utf-8", "replace")
+            lines.append(f"받은 크기: {len(raw)}바이트")
+            lines.append("th: " + " | ".join(re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r"<th[^>]*>(.*?)</th>", html, re.S | re.I))[:600])
+            trs = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I)
+            lines.append(f"tr 개수: {len(trs)}")
+            for tr in trs[:12]:
+                lines.append("tr: " + " | ".join(re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr, re.S | re.I))[:300])
+            lines.append("본문 앞부분: " + re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))[:500])
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None):
     """투자자예탁금·신용잔고(억원) 일별 자료를 deposit.json에 저장. 처음에는 길게, 이후에는 최근 페이지만 받아 합칩니다."""
-    get_bytes = get_bytes or http_bytes
+    def _web(url):  # 일반 브라우저처럼 접속(일부 사이트는 기본 접속 표시를 거절함)
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            "Referer": "https://finance.naver.com/sise/", "Accept": "text/html,application/xhtml+xml", "Accept-Language": "ko-KR,ko;q=0.9"})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return r.read()
+    get_bytes = get_bytes or _web
+    dbg = os.path.join(os.path.dirname(out_path) or ".", "deposit_debug.txt")
     old = []
     try:
         with open(out_path, encoding="utf-8") as f:
@@ -1126,16 +1169,38 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None):
         pass
     pages = pages or (3 if len(old) >= 200 else 30)
     got = {}
+    base = None
     for pg in range(1, pages + 1):
-        raw = retry(lambda pg=pg: get_bytes(f"https://finance.naver.com/sise/sise_deposit.naver?page={pg}"), what="예탁금")
-        try:
-            html = raw.decode("euc-kr", "replace")
-        except Exception:  # noqa: BLE001
-            html = raw.decode("utf-8", "replace")
-        rows = parse_deposit_html(html)
+        raw = None
+        rows = []
+        last_err = None
+        for b in ([base] if base else ["https://finance.naver.com/sise/sise_deposit.naver", "https://finance.naver.com/sise/sise_deposit.nhn"]):
+            try:
+                raw = None
+                for k in range(3):
+                    try:
+                        raw = get_bytes(f"{b}?page={pg}")
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        last_err = e
+                        log(f"  예탁금 {pg}페이지 시도 {k + 1} 실패: {e}")
+                        time.sleep(0.5 * (k + 1))
+                if raw is None:
+                    continue
+                try:
+                    html = raw.decode("euc-kr", "replace")
+                except Exception:  # noqa: BLE001
+                    html = raw.decode("utf-8", "replace")
+                rows = parse_deposit_html(html)
+                if rows:
+                    base = b
+                    break
+            except Exception as e:  # noqa: BLE001
+                last_err = e
         if not rows:
             if pg == 1:
-                raise RuntimeError("예탁금 표를 읽지 못했습니다(페이지 형식이 바뀌었을 수 있음). 기존 파일을 유지합니다.")
+                _deposit_debug(dbg, f"1페이지 실패. 마지막 오류: {last_err!r}", raw)
+                raise RuntimeError(f"예탁금 표를 읽지 못했습니다({last_err or '표 형식 불일치'}). data/deposit_debug.txt 참고.")
             break
         for d, dep, cr in rows:
             got[d] = [d, dep, cr]
@@ -1150,6 +1215,10 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"asof": rows[-1][0], "unit": "억원", "rows": rows}, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp, out_path)
+    try:
+        os.remove(dbg)
+    except OSError:
+        pass
     log(f"deposit.json 저장: {len(rows)}일, 최근 {rows[-1][0]} 예탁금 {rows[-1][1]:,.0f}억원")
 
 
