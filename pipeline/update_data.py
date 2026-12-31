@@ -1230,6 +1230,79 @@ def _freesis(days, post=None, trace=None):
     return "", []
 
 
+def _datago_items(txt):
+    d = json.loads(txt)
+    r = d.get("response", d)
+    code = (r.get("header") or {}).get("resultCode")
+    if code not in (None, "00", "0", "INFO-000"):
+        raise RuntimeError(f"공공데이터포털 오류 {code}: {(r.get('header') or {}).get('resultMsg')}")
+    it = ((r.get("body") or {}).get("items") or {})
+    it = it.get("item", []) if isinstance(it, dict) else it
+    return it if isinstance(it, list) else [it]
+
+
+def _to_eok(v):
+    """원(또는 백만원) 단위 숫자를 억원으로. 예탁금은 1조~1000조 범위(1e4~1e7억)에 들어오는 단위를 고릅니다."""
+    try:
+        x = float(str(v).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    for div in (1e8, 1e2):  # 원 -> 억원, 백만원 -> 억원
+        if 1e4 <= x / div <= 1e7:
+            return x / div
+    return None
+
+
+def fetch_deposit_datago(key, days, get_text=None, trace=None):
+    """공공데이터포털(금융위원회_금융투자협회종합통계정보)에서 투자자예탁금·신용융자 잔고를 받음. 반환: [(YYYY-MM-DD, 예탁금억원, 신용융자억원|None)]"""
+    import urllib.parse
+    trace = trace if trace is not None else []
+    k = key if "%" in key else urllib.parse.quote(key, safe="")
+    bgn = (dt.datetime.now(KST).date() - dt.timedelta(days=days)).strftime("%Y%m%d")
+    base = "https://apis.data.go.kr/1160100/service/GetKofiaStatisticsInfoService/"
+    def _get(op):
+        url = f"{base}{op}?serviceKey={k}&resultType=json&numOfRows=1000&pageNo=1&beginBasDt={bgn}"
+        if get_text:
+            return get_text(url)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=40) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            trace.append(f"  공공데이터 {op}: HTTP {e.code} 본문: {e.read().decode('utf-8', 'replace')[:300]!r}")
+            raise
+    txt = _get("getSecuritiesMarketTotalCapitalInfo")
+    try:
+        items = _datago_items(txt)
+    except Exception as e:  # noqa: BLE001
+        trace.append(f"  공공데이터 증시자금추이 해석 실패({e!r}). 응답 앞부분: {txt[:300]!r}")
+        raise
+    dep = {}
+    for it in items:
+        ds = str(it.get("basDt") or "")
+        v = _to_eok(it.get("invrDpsgAmt"))
+        if len(ds) == 8 and v is not None:
+            dep[f"{ds[:4]}-{ds[4:6]}-{ds[6:]}"] = v
+    if not dep:
+        trace.append(f"  공공데이터 증시자금추이: 읽을 행 없음. 첫 항목: {str(items[:1])[:300]}")
+        return []
+    cr = {}
+    try:
+        for it in _datago_items(_get("getGrantingOfCreditBalanceInfo")):
+            ds = str(it.get("basDt") or "")
+            try:
+                x = float(str(it.get("crdTrFingWhl")).replace(",", ""))
+            except (TypeError, ValueError):
+                continue
+            for div in (1e8, 1e2):
+                if 1e3 <= x / div <= 1e6:  # 신용융자 1천억~100조원 범위
+                    cr[f"{ds[:4]}-{ds[4:6]}-{ds[6:]}"] = x / div
+                    break
+    except Exception as e:  # noqa: BLE001
+        trace.append(f"  신용융자 잔고는 건너뜀: {e!r}")
+    return [(d, dep[d], cr.get(d)) for d in sorted(dep)]
+
+
 def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None, post=None):
     """투자자예탁금·신용잔고(억원) 일별 자료를 deposit.json에 저장. 네이버 -> 금융투자협회(FreeSIS) 순서로 시도하고,
     모두 실패하면 받은 내용의 일부를 data/deposit_debug.txt에 남깁니다."""
@@ -1250,10 +1323,26 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None, post=None):
     pages = pages or (3 if len(old) >= 200 else 30)
     got = {}
     notes = []
+    # 0) 공공데이터포털(권장: GitHub 서버 접속을 막지 않음)
+    dkey = os.environ.get("DATAGO_KEY")
+    if dkey:
+        tr0 = []
+        try:
+            for d, dep, cr in fetch_deposit_datago(dkey, 540 if len(old) < 200 else 40, trace=tr0):
+                got[d] = [d, dep, cr]
+            if got:
+                log(f"  공공데이터포털에서 예탁금 {len(got)}일 수신")
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"[공공데이터] 실패: {e!r}")
+        for t_ in tr0:
+            log(t_)
+        notes.extend(tr0)
+    else:
+        notes.append("[공공데이터] DATAGO_KEY 없음(공공데이터포털 인증키를 GitHub Secrets에 DATAGO_KEY로 등록하면 가장 안정적으로 받습니다)")
     # 1) 네이버
     base = None
     nav_fail = None
-    for pg in range(1, pages + 1):
+    for pg in range(1, (pages if not got else 0) + 1):
         raw = None
         rows = []
         last_err = None
