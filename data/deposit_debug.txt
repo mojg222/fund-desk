@@ -1,0 +1,11 @@
+[공공데이터] 실패: URLError(TimeoutError('timed out'))
+[네이버] 실패. 마지막 오류: None
+[FreeSIS] 실패: RuntimeError("FreeSIS 실패: URLError(TimeoutError('timed out'))")
+  FreeSIS 변형0: HTTP 200 text/html;charset=UTF-8
+  FreeSIS 변형0 해석 실패(JSONDecodeError('Expecting value: line 3 column 1 (char 4)')). 응답 앞부분: '\r\n\r\n<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">\r\n<html xmlns="http://www.w3.org/1999/xhtml">\r\n<head>\r\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />\r\n<title>일시적인 오류로 인해 서비스 연결이 되지 않습니다.</title>\r\n<meta name="generator" content="editplus" />\r\n<meta name="author" content="" />\r\n<meta name="keywords" content="" />\r\n<meta name="description" content="" />\r\n<style type="text/css">\r\nbody,p,h1,h2,h3,h4,h5'
+받은 크기: 104917바이트
+th: ���吏� | 怨�媛�������湲� 湲���� | 利�媛� | �����⑹��怨� 湲���� | 利�媛� | 二쇱����������� 湲���� | 利�媛� | ��쇳�⑺�������� 湲���� | 利�媛� | 梨�沅���������� 湲���� | 利�媛�
+tr 개수: 2
+tr: ���吏� | 怨�媛�������湲� 湲���� | 利�媛� | �����⑹��怨� 湲���� | 利�媛� | 二쇱����������� 湲���� | 利�媛� | ��쇳�⑺�������� 湲���� | 利�媛� | 梨�沅���������� 湲���� | 利�媛�
+tr: 
+본문 앞부분:  援���� : 利�������湲������� - Npay 利�沅� (self.__next_s=self.__next_s||[]).push([0,{"children":"// GLAD SDK 珥�湲� ��ㅼ��\n// 1) enablePersistAd: true\n// - SPA ���寃쎌����� ��ㅻ��媛�湲�/�����댁�� 蹂듭�� ��� 愿�怨� ��щ’��� ���吏�������\n// ��ъ�����/以�蹂� ������留���쇰�� ��명�� 源�鍮≪�� 諛� 愿�怨� �����ㅼ�� 諛⑹��\n//\n// 2) theme(hostMeta)\n// - 泥� �����댁�� 吏���� ��� ���鍮���ㅼ�� ���留� ������(light/dark/system)瑜�\n// 愿�怨� SDK��� �����ы����� 珥�湲� 愿�怨� �����щ�� ��щ��瑜� ���留�濡� ������������濡� ���\n// - ��ㅽ�щえ���濡� ������������ �
