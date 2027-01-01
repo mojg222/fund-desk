@@ -1707,16 +1707,70 @@ var _FD = FD;
     const out = {}; for (const g in acc) { out[g] = {}; for (const h of H) { const o = acc[g][h]; if (o && o.n >= 200) out[g][h] = { n: o.n, mean: o.s / o.n, ex: o.ex / o.n, up: o.up / o.n }; } }
     return (G.stg = out);
   }
+  function trendCalc(cl) { // 보이는 기간의 종가에서 자동 추세선(저점 연결 지지선·고점 연결 저항선)과 회귀 채널을 계산
+    const n = cl.length, k = Math.max(3, Math.round(n / 25)), lows = [], highs = [];
+    for (let i = 1; i < n - 2; i++) {
+      const l = Math.max(0, i - k), r = Math.min(n - 1, i + k); let isL = true, isH = true;
+      for (let j = l; j <= r; j++) { if (cl[j] < cl[i]) isL = false; if (cl[j] > cl[i]) isH = false; }
+      if (isL && i - l >= 2) lows.push(i); if (isH && i - l >= 2) highs.push(i);
+    }
+    const best = (pv, dir) => {
+      let bp = null; const P = pv.slice(-7);
+      for (let u = 0; u < P.length; u++) for (let w = u + 1; w < P.length; w++) {
+        const a = P[u], b = P[w]; if (b - a < Math.max(5, k * 2)) continue; const sl = (cl[b] - cl[a]) / (b - a); if (dir * sl <= 0) continue;
+        let ok = true; for (let j = a; j < n - 1; j++) { const ln = cl[a] + sl * (j - a); if (dir > 0 ? cl[j] < ln * 0.985 : cl[j] > ln * 1.015) { ok = false; break; } }
+        if (ok && (!bp || b - a > bp.b - bp.a || (b - a === bp.b - bp.a && b > bp.b))) bp = { a, b, sl };
+      }
+      if (!bp) return null; const at = (j) => cl[bp.a] + bp.sl * (j - bp.a); return Object.assign(bp, { at, now: at(n - 1), dev: cl[n - 1] / at(n - 1) - 1 });
+    };
+    const sup = best(lows, 1), res = best(highs, -1);
+    let sx = 0, sy = 0, sxx = 0, sxy = 0; for (let i = 0; i < n; i++) { sx += i; sy += cl[i]; sxx += i * i; sxy += i * cl[i]; }
+    const m = (n * sxy - sx * sy) / (n * sxx - sx * sx || 1), b0 = (sy - m * sx) / n; let ss = 0; for (let i = 0; i < n; i++) ss += (cl[i] - (b0 + m * i)) ** 2;
+    const sd = Math.sqrt(ss / n), reg = (i) => b0 + m * i;
+    return { sup, res, reg, m, sd, n, pos: sd ? (cl[n - 1] - (reg(n - 1) - 2 * sd)) / (4 * sd) : 0.5 };
+  }
+  function chanCalc(cl) { // 저점들을 잇는 하단선과 고점들을 잇는 상단선이 같은 기울기가 되도록, 양쪽에 닿는 피벗이 가장 많은 기울기를 고른다
+    const n = cl.length, k = Math.max(3, Math.round(n / 25)), lows = [], highs = [];
+    for (let i = 1; i < n - 2; i++) {
+      const l = Math.max(0, i - k), r = Math.min(n - 1, i + k); let isL = true, isH = true;
+      for (let j = l; j <= r; j++) { if (cl[j] < cl[i]) isL = false; if (cl[j] > cl[i]) isH = false; }
+      if (isL && i - l >= 2) lows.push(i); if (isH && i - l >= 2) highs.push(i);
+    }
+    const gap = Math.max(5, k * 2), L = lows.slice(-8), Hh = highs.slice(-8), cand = [];
+    [L, Hh].forEach((P) => { for (let u = 0; u < P.length; u++) for (let w = u + 1; w < P.length; w++) if (P[w] - P[u] >= gap) cand.push({ a: P[u], sl: (cl[P[w]] - cl[P[u]]) / (P[w] - P[u]) }); });
+    const mk = (sl, a) => {
+      let mn = Infinity, mx = -Infinity; for (let j = a; j < n; j++) { const d = cl[j] - sl * j; if (d < mn) mn = d; if (d > mx) mx = d; }
+      const tol = Math.max(1e-9, (mx - mn) * 0.08), lt = lows.filter((j) => j >= a && cl[j] - sl * j <= mn + tol), ht = highs.filter((j) => j >= a && cl[j] - sl * j >= mx - tol);
+      return { sl, a, mn, mx, lt, ht };
+    };
+    let best = null, bs = null;
+    cand.forEach((c) => {
+      const o = mk(c.sl, c.a); if (o.mx - o.mn < cl[n - 1] * 0.03) return;
+      const sc = Math.min(o.lt.length, 3) + Math.min(o.ht.length, 3), span = Math.max(o.lt.length ? o.lt[o.lt.length - 1] - o.lt[0] : 0, o.ht.length ? o.ht[o.ht.length - 1] - o.ht[0] : 0);
+      if (o.lt.length < 1 || o.ht.length < 1) return; const key = [sc, span];
+      if (!bs || key[0] > bs[0] || (key[0] === bs[0] && key[1] > bs[1])) { bs = key; best = o; }
+    });
+    let basis = '저점·고점 연결';
+    if (!best) { // 후보가 없으면 회귀 기울기
+      let sx = 0, sy = 0, sxx = 0, sxy = 0; for (let i = 0; i < n; i++) { sx += i; sy += cl[i]; sxx += i * i; sxy += i * cl[i]; }
+      best = mk((n * sxy - sx * sy) / (n * sxx - sx * sx || 1), 0); basis = '회귀 기울기';
+    }
+    const lo = (j) => best.mn + best.sl * j, up = (j) => best.mx + best.sl * j, mid = (j) => (lo(j) + up(j)) / 2, x0 = best.a;
+    const now = cl[n - 1], lw = lo(n - 1), hi = up(n - 1), pos = hi > lw ? (now - lw) / (hi - lw) : 0.5;
+    return { x0, lo, up, mid, pos, slope20: best.sl * 20 / cl[Math.floor((x0 + n) / 2)] * 100, basis, lt: best.lt, ht: best.ht };
+  }
   function chartSVG(st, t) {
     const C = chState(), days = C.r, s = Math.max(0, t - days + 1), n = t - s + 1;
     const W = 340, padL = 2, padR = 44, PW = W - padL - padR, top = 8, H = 168, VT = top + H + 8, VH = 34, FT = VT + VH + 8, FH = C.fl || C.cf ? 34 : 0;
     const bottom = FT + FH + (C.fl || C.cf ? 0 : -8) + 16;
-    const fc = null, hw = fc ? PW * 0.74 : PW, fw = PW - hw;
+    const fc = null, EXT = C.tl ? 42 : 0, hw = fc ? PW * 0.74 : PW * (n - 1) / (n - 1 + EXT || 1), fw = PW - hw;
     const x = (i) => padL + hw * (n > 1 ? i / (n - 1) : 0), xf = (k) => padL + hw + fw * (k / C.h);
     const cl = st.c.slice(s, t + 1);
     const mas = CH_MA.filter(([k]) => C.ma[k]).map(([k, col]) => [k, col, maOf(st, k).slice(s, t + 1)]);
     const bb = C.bb ? bbOf(st) : null, bu = bb ? bb.u.slice(s, t + 1) : null, bl = bb ? bb.l.slice(s, t + 1) : null;
+    const tc = C.tl ? chanCalc(cl) : null;
     let vals = cl.slice(); mas.forEach(([, , a]) => a.forEach((v) => v != null && vals.push(v)));
+    if (tc) { const cmn = Math.min.apply(null, cl) * 0.6, cmx = Math.max.apply(null, cl) * 1.6, cp = (v) => Math.max(cmn, Math.min(cmx, v)); [tc.x0, cl.length - 1, cl.length - 1 + EXT].forEach((i) => { vals.push(cp(tc.up(i)), cp(tc.lo(i))); }); }
     if (bb) { bu.forEach((v) => v != null && vals.push(v)); bl.forEach((v) => v != null && vals.push(v)); }
     if (fc) vals = vals.concat(fc.b80);
     let lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals); const pad = (hi - lo) * 0.06 || hi * 0.02; lo -= pad; hi += pad;
@@ -1768,18 +1822,33 @@ var _FD = FD;
     }
     let sb = '';
     if (C.stg) { const stp = hw / Math.max(1, n - 1); let i0 = 0; for (let i = 1; i <= n; i++) { if (i === n || stageAt(st, s + i) !== stageAt(st, s + i0)) { const g = stageAt(st, s + i0); if (g) { const x0 = Math.max(padL, x(i0) - stp / 2), x1 = Math.min(padL + hw, x(i - 1) + stp / 2); sb += `<rect x="${x0.toFixed(1)}" y="${top + H + 1}" width="${(x1 - x0).toFixed(1)}" height="5" fill="${STG[g][2]}"/>`; } i0 = i; } } }
+    let tls = '', tnote = '';
+    if (tc) {
+      const ne = n - 1 + EXT, xp = x(ne), xe = x(n - 1), ln = (f, col2, dash, w2) => `<line x1="${x(tc.x0).toFixed(1)}" y1="${y(f(tc.x0)).toFixed(1)}" x2="${xp.toFixed(1)}" y2="${y(f(ne)).toFixed(1)}" stroke="${col2}" stroke-width="${w2}" ${dash ? `stroke-dasharray="${dash}"` : ''} stroke-linecap="round"/>`;
+      const pct = Math.round(Math.max(0, Math.min(1, tc.pos)) * 100), zone = tc.pos > 1 ? '상단 돌파' : tc.pos < 0 ? '하단 이탈' : tc.pos >= 0.8 ? '상단권' : tc.pos <= 0.2 ? '하단권' : '중간권';
+      const ly = { u: y(tc.up(ne)) - 4, m: y(tc.mid(ne)), l: y(tc.lo(ne)) + 11 }; ly.m = Math.max(ly.u + 10, ly.m); ly.l = Math.max(ly.m + 10, ly.l); if (ly.l > top + H - 2) { ly.l = top + H - 2; ly.m = Math.min(ly.m, ly.l - 10); ly.u = Math.min(ly.u, ly.m - 10); } ly.u = Math.max(top + 19, ly.u);
+      const lab = (f, col2, key) => `<text x="${(xp - 3).toFixed(1)}" y="${ly[key].toFixed(1)}" text-anchor="end" font-size="9" font-weight="700" fill="${col2}" paint-order="stroke" stroke="var(--card,#fff)" stroke-width="3" stroke-linejoin="round">${fn(Math.round(f(ne)))}</text>`;
+      tls = `<clipPath id="tlc"><rect x="${padL}" y="${top}" width="${PW}" height="${H}"/></clipPath>`
+        + `<rect x="${xe.toFixed(1)}" y="${top}" width="${(xp - xe).toFixed(1)}" height="${H}" fill="#7c5cff" opacity=".045"/><line x1="${xe.toFixed(1)}" x2="${xe.toFixed(1)}" y1="${top}" y2="${top + H}" stroke="#8a8f98" stroke-dasharray="2 3" opacity=".7"/>`
+        + `<text x="${(xe + 3).toFixed(1)}" y="${top + 10}" font-size="8.5" fill="#8a8f98">오늘 → +2개월</text><g clip-path="url(#tlc)">`
+        + `<path d="M${x(tc.x0).toFixed(1)} ${y(tc.up(tc.x0)).toFixed(1)}L${xp.toFixed(1)} ${y(tc.up(ne)).toFixed(1)}L${xp.toFixed(1)} ${y(tc.lo(ne)).toFixed(1)}L${x(tc.x0).toFixed(1)} ${y(tc.lo(tc.x0)).toFixed(1)}Z" fill="#7c5cff" opacity=".08"/>`
+        + ln(tc.up, '#ff2d55', '', 2.2) + ln(tc.mid, '#7c5cff', '6 4', 1.6) + ln(tc.lo, '#00a86b', '', 2.2)
+        + tc.ht.map((j) => `<circle cx="${x(j).toFixed(1)}" cy="${y(cl[j]).toFixed(1)}" r="3" fill="#fff" stroke="#ff2d55" stroke-width="1.8"/>`).join('') + tc.lt.map((j) => `<circle cx="${x(j).toFixed(1)}" cy="${y(cl[j]).toFixed(1)}" r="3" fill="#fff" stroke="#00a86b" stroke-width="1.8"/>`).join('') + '</g>'
+        + lab(tc.up, '#ff2d55', 'u') + lab(tc.mid, '#7c5cff', 'm') + lab(tc.lo, '#00a86b', 'l');
+      tnote = `<div class="rd num" style="margin-top:4px"><b>추세 채널</b> · 현재 <b>${zone}${tc.pos >= 0 && tc.pos <= 1 ? '(' + pct + '%)' : ''}</b> · 채널 기울기 한 달 ${fpct(tc.slope20, 1)}</div><div class="rd num" style="margin-top:2px">2개월 뒤(약 ${EXT}거래일) 채널 가격대: <span style="color:#ff2d55"><b>상단 ${fn(Math.round(tc.up(ne)))}</b></span> · <span style="color:#7c5cff"><b>중간 ${fn(Math.round(tc.mid(ne)))}</b></span> · <span style="color:#00a86b"><b>하단 ${fn(Math.round(tc.lo(ne)))}</b></span></div><div class="hint" style="margin-top:2px">${tc.basis === '회귀 기울기' ? '조건에 맞는 저점·고점 쌍이 없어 회귀 기울기에 맞춘 평행 채널' : '저점들과 고점들에 가장 많이 닿도록 고른 평행 채널 (동그라미는 선에 닿은 저점·고점, 종가는 두 선 안에 있음)'}입니다. 2개월 구간은 지금 기울기가 그대로 이어진다고 가정한 단순 연장선이며, 예측이 아닙니다. 매수·매도 신호도 아닙니다.</div>`;
+    }
     UI.cd = { st, t, s, n, W, padL, hw, fl, mas: mas.map(([k]) => k) };
     return `<svg class="chart" id="chart" viewBox="0 0 ${W} ${bottom}" role="img" aria-label="${esc(st.name)} 최근 ${n}거래일 주가 차트">
       <defs><linearGradient id="chg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".28"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>
       ${g}${xl}
       <path d="${path(cl)}L${x(n - 1).toFixed(1)} ${top + H}L${x(0).toFixed(1)} ${top + H}Z" fill="url(#chg)"/>
-      ${bbs}${mas.map(([k, c2, a]) => `<path class="c-ma" stroke="${c2}" d="${path(a)}"/>`).join('')}
+      ${bbs}${tls}${mas.map(([k, c2, a]) => `<path class="c-ma" stroke="${c2}" d="${path(a)}"/>`).join('')}
       <path class="c-px" style="stroke:${col}" d="${path(cl)}"/>${fan}${bbm}
       ${lab(mx, cl[mx], true)}${mn !== mx ? lab(mn, cl[mn], false) : ''}
       <line x1="${padL}" x2="${W - padR}" y1="${ly.toFixed(1)}" y2="${ly.toFixed(1)}" stroke="${col}" stroke-width=".8" stroke-dasharray="2 2"/>
       <rect x="${W - padR + 1}" y="${(ly - 7).toFixed(1)}" width="${padR - 2}" height="14" rx="3" fill="${col}"/><text x="${W - padR / 2}" y="${(ly + 3).toFixed(1)}" text-anchor="middle" style="fill:#fff;font-weight:700">${fn(last)}</text>
       ${sb}<text x="${padL + 1}" y="${VT + 8}">거래량</text>${vb}${ob}${fb}
-      <line id="xh" class="c-xh" x1="0" x2="0" y1="${top}" y2="${FT + FH}" style="display:none"/></svg>`;
+      <line id="xh" class="c-xh" x1="0" x2="0" y1="${top}" y2="${FT + FH}" style="display:none"/></svg>${tnote}`;
   }
   function stageBox(st, t) {
     const g = stageAt(st, t), ss = stageStats(), pc = (v) => fpct(v * 100, 1);
@@ -1813,6 +1882,7 @@ var _FD = FD;
       const ratio = (f * 1e8) / (tv || 1), ret = c[t] / c[t - 20] - 1;
       if (ratio < -0.02 && ret > 0) out.push(['수급 분산괴리', '주가 20일 ' + fpct(ret * 100, 1) + ' · 외인+기관 순매도', '−3.1%p']);
     }
+    if (t >= 70) { const tc = trendCalc(st.c.slice(t - 59, t + 1)); if (tc.sd && tc.pos >= 0.85 && tc.m > 0) out.push(['상승 채널 상단권', '최근 60일 회귀 채널의 ' + Math.round(Math.min(1, tc.pos) * 100) + '% 위치', '−5.0%p']); }
     const m20 = maOf(st, 20);
     for (let k = 0; k < 5 && t - k >= 25; k++) { const i = t - k, d = c[i] / m20[i] - 1, pd = c[i - 1] / m20[i - 1] - 1, sl = m20[i] / m20[i - 5] - 1; if (sl > 0.005 && d > 0.08 && pd <= 0.08) { out.push(['그랜빌 매도8(20일선 과열)', k ? k + '거래일 전' : '오늘', '−5.1%p']); break; } }
     return out;
@@ -1826,7 +1896,7 @@ var _FD = FD;
     const C = chState(), px = st.c[t];
     const bt = (k, v, on, l) => `<button data-act="ch-set" data-k="${k}" data-v="${v}" aria-pressed="${on}">${l}</button>`;
     let h = `<div class="seg" role="group" aria-label="기간">${CH_RANGE.filter(([d]) => d <= st.c.length + 20).map(([d, l]) => bt('r', d, C.r === d, l)).join('')}</div>
-      <div class="chips" role="group" aria-label="차트 표시">${CH_MA.map(([k, c2]) => `<button class="chip tg" data-act="ch-set" data-k="ma" data-v="${k}" aria-pressed="${!!C.ma[k]}"><i style="background:${c2}"></i>${k}일선</button>`).join('')}<button class="chip tg" data-act="ch-set" data-k="stg" data-v="1" aria-pressed="${C.stg}">스테이지</button><button class="chip tg" data-act="ch-set" data-k="bb" data-v="1" aria-pressed="${!!C.bb}">볼린저</button><button class="chip tg" data-act="ch-set" data-k="fl" data-v="1" aria-pressed="${C.fl}">수급</button><button class="chip tg" data-act="ch-set" data-k="cf" data-v="1" aria-pressed="${!!C.cf}">누적수급</button><button class="chip tg" data-act="ch-set" data-k="obv" data-v="1" aria-pressed="${!!C.obv}">OBV</button></div>
+      <div class="chips" role="group" aria-label="차트 표시">${CH_MA.map(([k, c2]) => `<button class="chip tg" data-act="ch-set" data-k="ma" data-v="${k}" aria-pressed="${!!C.ma[k]}"><i style="background:${c2}"></i>${k}일선</button>`).join('')}<button class="chip tg" data-act="ch-set" data-k="stg" data-v="1" aria-pressed="${C.stg}">스테이지</button><button class="chip tg" data-act="ch-set" data-k="tl" data-v="1" aria-pressed="${!!C.tl}">추세 채널</button><button class="chip tg" data-act="ch-set" data-k="bb" data-v="1" aria-pressed="${!!C.bb}">볼린저</button><button class="chip tg" data-act="ch-set" data-k="fl" data-v="1" aria-pressed="${C.fl}">수급</button><button class="chip tg" data-act="ch-set" data-k="cf" data-v="1" aria-pressed="${!!C.cf}">누적수급</button><button class="chip tg" data-act="ch-set" data-k="obv" data-v="1" aria-pressed="${!!C.obv}">OBV</button></div>
       ${chartSVG(st, t)}<div class="rd num" id="chart-read">차트를 터치하면 일별 값이 표시됩니다.</div>`;
     h += warnBox(st, t);
     if (C.stg) h += stageBox(st, t);
@@ -2418,7 +2488,7 @@ const FIN_NA_RE = /금융|은행|보험|증권|캐피탈|카드|지주/;
 Object.assign(EXT_ACT, {
   'ch-set': (el, d) => {
     const C = chState(), k = d.k, v = +d.v;
-    if (k === 'r') C.r = v; else if (k === 'ma') C.ma[v] = !C.ma[v]; else if (k === 'stg') { C.stg = !C.stg; if (C.stg) C.ma = { 5: true, 20: true, 40: true, 60: false, 120: false }; } else if (k === 'fl') C.fl = !C.fl; else if (k === 'bb') C.bb = !C.bb; else if (k === 'cf') C.cf = !C.cf; else if (k === 'obv') C.obv = !C.obv; else if (k === 'fc') C.fc = !C.fc; else if (k === 'h') { C.h = v; C.fc = true; }
+    if (k === 'r') C.r = v; else if (k === 'ma') C.ma[v] = !C.ma[v]; else if (k === 'stg') { C.stg = !C.stg; if (C.stg) C.ma = { 5: true, 20: true, 40: true, 60: false, 120: false }; } else if (k === 'fl') C.fl = !C.fl; else if (k === 'bb') C.bb = !C.bb; else if (k === 'tl') C.tl = !C.tl; else if (k === 'ch') C.ch = !C.ch; else if (k === 'cf') C.cf = !C.cf; else if (k === 'obv') C.obv = !C.obv; else if (k === 'fc') C.fc = !C.fc; else if (k === 'h') { C.h = v; C.fc = true; }
     const c = $('#chart-card'); if (c && UI.cd) c.innerHTML = `<h2>주가 차트<small>종가 · 거래량 · 이동평균</small></h2>${chartCard(UI.cd.st, UI.cd.t)}`;
   },
   'sec-sort': (el, d) => { UI.secSort = d.k; rerender(); },
