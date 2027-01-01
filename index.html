@@ -1473,9 +1473,9 @@ var _FD = FD;
   function depTile() {
     const d = depInfo(), jo = (v) => (v / 1e4).toFixed(1) + '조';
     if (!d) return `<div class="tile therm"><div class="k">투자자예탁금</div><div class="trow">${thermo(0, '#9aa5b1')}<div class="tv"><div class="v num" style="font-size:15px">연결 전</div></div></div><div class="s">다음 자동 갱신부터 표시됩니다.</div></div>`;
-    return `<div class="tile therm" role="img" aria-label="투자자예탁금 ${jo(d.last[1])}, 20거래일 전보다 ${d.lab[0]}"><div class="k">투자자예탁금</div>
+    return `<button class="tile therm" style="border:0;text-align:left" data-act="trend" data-k="dep" aria-label="투자자예탁금 ${jo(d.last[1])}, 20거래일 전보다 ${d.lab[0]}. 추세 보기"><div class="k">투자자예탁금</div>
       <div class="trow">${thermo(d.pos, d.lab[2])}<div class="tv"><div class="v num">${jo(d.last[1])}</div><span class="tl" style="color:${d.lab[1]}">${d.lab[0]}</span></div></div>
-      <div class="s num">20일 <b class="${cls(d.chg)}">${fpct(d.chg * 100, 1)}</b></div><div class="s num">${fsign((d.last[1] - d.base[1]) / 1e4, 1)}조</div><div class="s num">${d.last[0].slice(5)} · 상위 ${Math.max(1, Math.round(100 - d.pos))}%</div>${d.cr != null ? `<div class="s num mute">신용 ${jo(d.last[2])}</div>` : ''}</div>`;
+      <div class="s num">20일 <b class="${cls(d.chg)}">${fpct(d.chg * 100, 1)}</b></div><div class="s num">${fsign((d.last[1] - d.base[1]) / 1e4, 1)}조</div><div class="s num">${d.last[0].slice(5)} · 상위 ${Math.max(1, Math.round(100 - d.pos))}%</div>${d.cr != null ? `<div class="s num mute">신용 ${jo(d.last[2])}</div>` : ''}</button>`;
   }
   /* 투자자별 수급 온도계: 시장 전체(KOSPI+KOSDAQ 종목 합산) 20일 순매수/거래대금이 최근 1년 중 어디쯤인지 */
   function mktFlow() {
@@ -1495,7 +1495,7 @@ var _FD = FD;
       const r = []; for (let j = 19; j < N; j++) r.push({ sum: pa[j + 1] - pa[j - 19], ratio: ((pa[j + 1] - pa[j - 19]) / ((pt[j + 1] - pt[j - 19]) || 1)) * 100 });
       return r;
     };
-    return (G.mf = { n: st0.length, asof: G.asOf, date: cal[N - 1], f: mk(F), i: mk(I), br });
+    return (G.mf = { n: st0.length, asof: G.asOf, date: cal[N - 1], dates: cal.slice(19), f: mk(F), i: mk(I), br });
   }
   function flowInfo(key) {
     const m = mktFlow(); if (!m || m[key].length < 30) return null;
@@ -1508,11 +1508,11 @@ var _FD = FD;
   function flowTile(key, name) {
     const f = flowInfo(key); if (!f) return `<div class="tile therm"><div class="k">${name}</div><div class="s">자료 부족</div></div>`;
     const jo = (v) => fsign(v / 1e4, 1) + '조', tr = f.d > 0.3 ? ['개선', 'var(--up)'] : f.d < -0.3 ? ['악화', 'var(--dn)'] : ['비슷', 'var(--ink2)'];
-    return `<div class="tile therm" role="img" aria-label="${name} 20일 ${jo(f.last.sum)}, ${f.lab[0]}, 5일 전보다 ${tr[0]}"><div class="k">${name}</div>
+    return `<button class="tile therm" style="border:0;text-align:left" data-act="trend" data-k="${key}" aria-label="${name} 20일 ${jo(f.last.sum)}, ${f.lab[0]}, 5일 전보다 ${tr[0]}. 추세 보기"><div class="k">${name}</div>
       <div class="trow">${thermo(f.pos, f.lab[1])}<div class="tv"><div class="v num ${cls(f.last.sum)}">${jo(f.last.sum)}</div><span class="tl" style="color:${f.lab[1]}">${f.lab[0]}</span></div></div>
       <div class="s num">20일 누적 · 거래대금의 ${fpct(f.last.ratio, 1)}</div>
       <div class="s num">5일 전보다 <b style="color:${tr[1]}">${tr[0]}</b> (${fsign(f.d, 1)}%p)</div>
-      ${f.breadth != null ? `<div class="s num">순매수 종목 ${f.breadth.toFixed(0)}%</div>` : ''}<div class="s num mute">${f.date.slice(5)} · 1년 중 ${Math.round(f.pos)}분위</div></div>`;
+      ${f.breadth != null ? `<div class="s num">순매수 종목 ${f.breadth.toFixed(0)}%</div>` : ''}<div class="s num mute">${f.date.slice(5)} · 1년 중 ${Math.round(f.pos)}분위</div></button>`;
   }
   function viewHome() {
     const an = FD_.analyzePortfolio(S.trades, G.byCode, G.asOf, S.W, S.cfg, S.cash);
@@ -1529,7 +1529,7 @@ var _FD = FD;
     h += `<div class="sec-h"><h2>시장 온도</h2><span>${G.asOf} 종가 기준</span></div><div class="tiles t3">`;
     for (const mk of ['KOSPI', 'KOSDAQ']) {
       const ms = FD_.marketStats(G.stocks, mk, G.asOf, S.W), tp = tempOf(ms.avg);
-      h += `<button class="tile therm" style="border:0;text-align:left" data-act="goto-rank" data-mk="${mk}" aria-label="${mk} 평균 매력도 ${ms.avg.toFixed(0)}점, ${tp[0]}"><div class="k">${mk} 매력도</div>
+      h += `<button class="tile therm" style="border:0;text-align:left" data-act="trend" data-k="${mk}" aria-label="${mk} 평균 매력도 ${ms.avg.toFixed(0)}점, ${tp[0]}"><div class="k">${mk} 매력도</div>
         <div class="trow">${thermo(ms.avg)}<div class="tv"><div class="v num">${ms.avg.toFixed(0)}점</div><span class="tl" style="color:${tp[1]}">${tp[0]}</span></div></div>
         <div class="s num">20일선 위 ${ms.above.toFixed(0)}%</div><div class="s num"><span class="up">${ms.up}↑</span> <span class="dn">${ms.dn}↓</span></div>
         <div class="s num ${cls(ms.flow5)}">5일 수급 ${fsign(ms.flow5)}억</div></button>`;
@@ -2287,6 +2287,74 @@ function secHome() {
     ${inF.map((o) => `<span class="chip tag" style="color:var(--up)">▲ ${esc(o.sec)} +${o.dsh.toFixed(1)}%p</span>`).join('')}${outF.map((o) => `<span class="chip tag" style="color:var(--dn)">▼ ${esc(o.sec)} ${o.dsh.toFixed(1)}%p</span>`).join('')}</div>
     <div class="hint" style="margin-top:6px">전체 거래대금에서 업종이 차지하는 비중 변화(최근 20일 vs 직전 60일)</div></div>`;
 }
+/* ---------- 온도계 추세 화면 ---------- */
+function trendSeries(k) {
+  if (k === 'KOSPI' || k === 'KOSDAQ') {
+    G.tr = G.tr || {}; const key = k + G.asOf + S.W.trend + S.W.flow + S.W.mom + S.W.vol + S.W.risk;
+    if (G.tr[k] && G.tr[k].key === key) return G.tr[k];
+    const dts = G.rankDates.slice(-252), pick = []; for (let i = dts.length - 1; i >= 0; i -= 2) pick.unshift(dts[i]);
+    const v = pick.map((d) => FD_.marketStats(G.stocks, k, d, S.W).avg);
+    return (G.tr[k] = { key, d: pick, v, unit: '점', name: k + ' 평균 매력도', zones: true, fmt: (x) => x.toFixed(0) + '점', type: 'att' });
+  }
+  if (k === 'dep') {
+    if (!DEP) return null; const r = DEP.rows.slice(-252);
+    return { d: r.map((x) => x[0]), v: r.map((x) => x[1] / 1e4), v2: r.map((x) => (x[2] != null ? x[2] / 1e4 : null)), name: '투자자예탁금', fmt: (x) => x.toFixed(1) + '조', type: 'dep' };
+  }
+  const m = mktFlow(); if (!m) return null; const r = m[k].slice(-252), ds = m.dates.slice(-252);
+  return { d: ds, v: r.map((x) => x.ratio), sum: r.map((x) => x.sum), name: (k === 'f' ? '외국인' : '기관') + ' 수급', fmt: (x) => fpct(x, 1), type: 'flow', zero: true };
+}
+function trendChartHTML(T, rng) {
+  const n0 = T.d.length;
+  const a = T.type === 'att' ? Math.max(0, n0 - (rng === '3M' ? 32 : rng === '6M' ? 64 : n0)) : Math.max(0, n0 - (rng === '3M' ? 63 : rng === '6M' ? 126 : n0));
+  const d = T.d.slice(a), v = T.v.slice(a), n = d.length, W = 340, H = 190, padL = 6, padR = 40, top = 10, bot = 24, hw = W - padL - padR, hh = H - top - bot;
+  let mn = Math.min.apply(null, v), mx = Math.max.apply(null, v); if (T.zones) { mn = Math.min(mn, 30); mx = Math.max(mx, 70); } if (T.zero) { mn = Math.min(mn, 0); mx = Math.max(mx, 0); }
+  const pd = (mx - mn) * 0.08 || 1; mn -= pd; mx += pd;
+  const x = (i) => padL + hw * (n > 1 ? i / (n - 1) : 0), y = (val) => top + hh - ((val - mn) / (mx - mn)) * hh;
+  let g = '';
+  if (T.zones) { [[0, 35, '#2b6cd9'], [35, 45, '#2f9bb5'], [45, 55, '#3a9a6b'], [55, 65, '#e08a1e'], [65, 100, '#e5484d']].forEach(([lo, hi, c]) => { const y1 = y(Math.min(hi, mx)), y2 = y(Math.max(lo, mn)); if (y2 > y1) g += `<rect x="${padL}" y="${y1.toFixed(1)}" width="${hw}" height="${(y2 - y1).toFixed(1)}" fill="${c}" opacity=".07"/>`; }); [35, 45, 55, 65].forEach((t) => { if (t > mn && t < mx) g += `<line x1="${padL}" x2="${W - padR}" y1="${y(t).toFixed(1)}" y2="${y(t).toFixed(1)}" stroke="var(--line)" stroke-dasharray="2 3"/><text x="${W - padR + 3}" y="${(y(t) + 3).toFixed(1)}" font-size="9" fill="var(--mute)">${t}</text>`; }); }
+  else { for (let k = 0; k <= 3; k++) { const val = mn + ((mx - mn) * k) / 3; g += `<line x1="${padL}" x2="${W - padR}" y1="${y(val).toFixed(1)}" y2="${y(val).toFixed(1)}" stroke="var(--line)" stroke-dasharray="2 3"/><text x="${W - padR + 3}" y="${(y(val) + 3).toFixed(1)}" font-size="9" fill="var(--mute)">${T.type === 'flow' ? val.toFixed(1) + '%' : val.toFixed(0)}</text>`; } }
+  if (T.zero && mn < 0 && mx > 0) g += `<line x1="${padL}" x2="${W - padR}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}" stroke="var(--ink2)" stroke-width=".8"/>`;
+  const line = v.map((val, i) => (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(val).toFixed(1)).join('');
+  const col = T.type === 'att' ? tempOf(v[n - 1])[1] : 'var(--brand,#0a7d6e)';
+  let mon = '', lastM = '', lastX = -99; d.forEach((dd, i) => { const m = dd.slice(5, 7); if (m !== lastM) { lastM = m; if (x(i) - lastX > 34) { mon += `<text x="${Math.max(x(i), padL + 8).toFixed(1)}" y="${H - 6}" font-size="9.5" fill="var(--mute)" text-anchor="middle">${+m}월</text>`; lastX = x(i); } } });
+  let imx = v.indexOf(Math.max.apply(null, v)), imn = v.indexOf(Math.min.apply(null, v));
+  const lab = (i, t) => `<circle cx="${x(i).toFixed(1)}" cy="${y(v[i]).toFixed(1)}" r="2.5" fill="${col}"/><text x="${Math.min(x(i), W - padR - 2).toFixed(1)}" y="${(y(v[i]) + (t === 'max' ? -6 : 13)).toFixed(1)}" font-size="9.5" fill="var(--ink2)" text-anchor="${x(i) > W - padR - 40 ? 'end' : 'middle'}">${T.fmt(v[i])}</text>`;
+  UI.trd = { d, v, sum: T.sum ? T.sum.slice(a) : null, v2: T.v2 ? T.v2.slice(a) : null, W, padL, hw, T };
+  let v2 = '';
+  return `<svg id="trchart" viewBox="0 0 ${W} ${H}" width="100%" style="touch-action:pan-y;display:block">${g}<path d="${line}L${x(n - 1).toFixed(1)} ${(top + hh)}L${x(0).toFixed(1)} ${(top + hh)}Z" fill="${col}" opacity=".10"/><path d="${line}" fill="none" stroke="${col}" stroke-width="2"/>${lab(imx, 'max')}${lab(imn, 'min')}
+    <circle cx="${x(n - 1).toFixed(1)}" cy="${y(v[n - 1]).toFixed(1)}" r="3.5" fill="${col}" stroke="var(--card,#fff)" stroke-width="1.5"/>${mon}<line id="trxh" x1="0" x2="0" y1="${top}" y2="${top + hh}" stroke="var(--ink2)" stroke-width=".8" style="display:none"/></svg>
+    <div id="tr-read" class="hint num" style="min-height:18px;margin-top:4px">${d[n - 1]} · <b>${T.fmt(v[n - 1])}</b></div>`;
+}
+function trendSheet(k) {
+  const T = trendSeries(k); if (!T || T.v.length < 5) { toast('추세를 그릴 자료가 부족합니다.'); return; }
+  UI.trK = k; UI.trR = UI.trR || '6M';
+  openSheet(`<div class="hd"><h2>${esc(T.name)} 추세</h2><button class="btn sm ghost" data-act="close">닫기</button></div><div id="tr-body">${trendBody(k, T)}</div>`);
+}
+function trendBody(k, T) {
+  const v = T.v, n = v.length, last = v[n - 1], at = (b) => (n > b ? v[n - 1 - b] : null), step = T.type === 'att' ? 2 : 1;
+  const b20 = at(Math.round(20 / step)), b60 = at(Math.round(60 / step));
+  const dl = (x) => (x == null ? '-' : (T.type === 'dep' ? fpct((last / x - 1) * 100, 1) : T.type === 'flow' ? fsign(last - x, 1) + '%p' : fsign(last - x, 0) + '점'));
+  let head = '';
+  if (T.type === 'att') { const tp = tempOf(last); head = `<span class="chip tag" style="color:${tp[1]}">${tp[0]}</span>`; }
+  if (T.type === 'flow') head = `<span class="num ${cls(T.sum[n - 1])}" style="font-weight:700">${fsign(T.sum[n - 1] / 1e4, 1)}조</span>`;
+  return `<div class="row" style="align-items:baseline;gap:8px"><div class="big num" style="font-size:26px">${T.fmt(last)}</div>${head}</div>
+    <div class="seg" style="margin:8px 0" role="group" aria-label="기간">${['3M', '6M', '1Y'].map((r) => `<button data-act="tr-set" data-r="${r}" aria-pressed="${UI.trR === r}">${r === '3M' ? '3개월' : r === '6M' ? '6개월' : '1년'}</button>`).join('')}</div>
+    ${trendChartHTML(T, UI.trR)}
+    <div class="tiles t3" style="margin-top:10px"><div class="tile"><div class="k">20일 전 대비</div><div class="s num"><b>${dl(b20)}</b></div></div><div class="tile"><div class="k">60일 전 대비</div><div class="s num"><b>${dl(b60)}</b></div></div><div class="tile"><div class="k">1년 최고·최저</div><div class="s num">${T.fmt(Math.max.apply(null, v))} · ${T.fmt(Math.min.apply(null, v))}</div></div></div>
+    <p class="hint" style="margin-top:8px">${T.type === 'att' ? '시장 안 종목들의 매력도 평균(0~100)입니다. 배경 색띠는 온도계 구간(냉각~과열)이고, 2거래일 간격으로 계산합니다.' : T.type === 'dep' ? '증권계좌에 들어 있는 대기 자금입니다. 선이 올라가면 주식으로 들어올 자금이 늘어난다는 뜻입니다.' + (T.v2 && T.v2[T.v2.length - 1] != null ? ` 신용잔고는 ${fn(T.v2[T.v2.length - 1], 1)}조입니다.` : '') : '최근 20일 순매수 금액을 같은 기간 전체 거래대금으로 나눈 값입니다. 0보다 위면 순매수, 아래면 순매도입니다.'} 정보용이며 점수·신호에는 반영하지 않습니다.</p>
+    ${T.type === 'att' ? `<div class="row" style="margin-top:8px"><button class="btn soft" data-act="goto-rank" data-mk="${k}">${k} 매력도 TOP10 보기</button></div>` : ''}`;
+}
+Object.assign(EXT_ACT, {
+  'trend': (el, d) => trendSheet(d.k),
+  'tr-set': (el, d) => { UI.trR = d.r; const T = trendSeries(UI.trK), b = $('#tr-body'); if (T && b) b.innerHTML = trendBody(UI.trK, T); },
+});
+document.addEventListener('pointermove', (e) => {
+  const svg = e.target.closest && e.target.closest('#trchart'); if (!svg || !UI.trd) return;
+  const r = svg.getBoundingClientRect(), { d, v, sum, v2, W, padL, hw, T } = UI.trd, n = v.length;
+  const i = Math.max(0, Math.min(n - 1, Math.round((((e.clientX - r.left) / r.width) * W - padL) / hw * (n - 1))));
+  const xx = padL + hw * (n > 1 ? i / (n - 1) : 0), xh = $('#trxh'); xh.setAttribute('x1', xx); xh.setAttribute('x2', xx); xh.style.display = '';
+  $('#tr-read').innerHTML = `${d[i]} · <b>${T.fmt(v[i])}</b>${sum ? ` · <span class="${cls(sum[i])}">${fsign(sum[i] / 1e4, 1)}조</span>` : ''}${v2 && v2[i] != null ? ` · 신용 ${v2[i].toFixed(1)}조` : ''}`;
+});
 function divHome() {
   const n = UI.divN === 10 ? 10 : 3;
   let h = `<div class="sec-h"><h2>배당 매력도 TOP${n}</h2><button class="btn sm soft" data-act="div-more">${n === 3 ? 'TOP10 보기' : '접기'}</button></div><div class="card list">`;
