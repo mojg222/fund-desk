@@ -1269,7 +1269,7 @@ var _FD = FD;
   let UI = { tab: 'home', mk: 'KOSPI', rankDate: null, filter: 'all', sheet: null, tf: null, sub: { pf: 'hold', mk: 'rank', idea: 'ideas' }, ideaF: 'all', evShowDone: false, pick: {} };
   let M = { series: {}, asof: '', isSample: true };
   const EXT_ACT = {}, EXT_IN = {};
-  let NEWS = null, DART = null, VAL = null, EVT = null, FUND = null, DEP = null;
+  let NEWS = null, DART = null, VAL = null, EVT = null, FUND = null, DEP = null, TENF = null, TLOG = null;
   const modeOf = () => (S.profile === 'short' ? 'short' : S.profile === 'long' ? 'long' : 'base');
   const syncMode = () => FD_.setMode(modeOf()); // 단기형·중장기형은 점수식이 다르고, 기본·내 설정은 기본 점수식
   const stateJSON = () => JSON.stringify({ trades: S.trades, cash: S.cash, nextId: S.nextId, W: S.W, cfg: S.cfg, ideas: S.ideas, events: S.events, watch: S.watch, profile: S.profile, customW: S.customW, vp: S.vp, px2: S.px2 });
@@ -1375,9 +1375,11 @@ var _FD = FD;
     G.cachedSig = cachedSig;
     // 저장된 시세가 없으면(첫 방문) 어쩔 수 없이 먼저 받음
     let firstDl = null;
-    const small = Promise.all(['macro.json', 'valuation.json', 'fundamental.json', 'events.json', 'dart.json', 'news.json', 'deposit.json'].map((n, i) => getJSON(n, [12000, 20000, 20000, 15000, 12000, 12000, 12000][i])));
+    const small = Promise.all(['macro.json', 'valuation.json', 'fundamental.json', 'events.json', 'dart.json', 'news.json', 'deposit.json', 'ten_flags.json', 'ten_log.json'].map((n, i) => getJSON(n, [12000, 20000, 20000, 15000, 12000, 12000, 12000, 12000, 12000][i])));
     if (!mk) { const sig = await marketSig(); const st = await downloadMarket(); if (st) { mk = st; src = 'auto'; kv.set('market', { stocks: st.map(slim), sig }); G.cachedSig = sig; } firstDl = true; }
-    const [jm, jv, jf, je, jd, jn, jp] = await small;
+    const [jm, jv, jf, je, jd, jn, jp, jtf, jtl] = await small;
+    if (jtf && jtf.stocks) TENF = jtf;
+    if (jtl && Array.isArray(jtl.rows)) TLOG = jtl;
     if (jp && Array.isArray(jp.rows) && jp.rows.length > 1) DEP = jp;
     if (jm) { const p = FD_.parseMacro(JSON.stringify(jm)); if (p.macro && (!mc || p.macro.asof >= mc.asof)) { mc = p.macro; kv.set('macro', mc); } }
     if (jv && jv.stocks) VAL = jv;
@@ -2182,21 +2184,31 @@ function tenList() {
     const dd = c[i] / hi - 1, surge = t20 / 20 / (t60 / 60), r20 = c[i] / c[i - 20] - 1, fd = st.fund;
     if (!(dd < -0.4 && surge >= 1.5 && r20 < 0.1)) continue;
     if (fd && fd.dr != null && fd.dr >= 200) continue; // 부채비율 200% 이상은 제외(생존 안전장치)
+    const tf = TENF && TENF.stocks[st.code]; if (tf && tf.sev && tf.sev.length) continue; // 관리종목·상장폐지·회생·횡령 등 심각 공시
     const sc = Math.min(-dd, 0.8) / 0.8 * 50 + Math.min(surge, 3.5) / 3.5 * 40 + (r20 >= -0.25 && r20 <= 0.05 ? 10 : 0);
-    out.push({ st, dd, surge, r20, sc, tv: t20 / 20 / 1e8, fr: (f * 1e8) / t20, ir: (ii * 1e8) / t20, fd, px: c[i], ret1: c[i] / c[i - 1] - 1 });
+    out.push({ st, tf, chk: !!(TENF && TENF.chk && TENF.chk.indexOf(st.code) >= 0), dd, surge, r20, sc, tv: t20 / 20 / 1e8, fr: (f * 1e8) / t20, ir: (ii * 1e8) / t20, fd, px: c[i], ret1: c[i] / c[i - 1] - 1 });
   }
   out.sort((a, b) => b.sc - a.sc);
   G.ten = { asof: G.asOf, n: G.stocks.length, list: out };
   return out;
 }
+function tenLogCard() {
+  if (!TLOG || !TLOG.rows.length) return `<div class="hint" style="margin:0 4px 8px">📒 실전 기록: 매일 TOP10이 자동 기록되면 이후 20·60거래일 성과가 여기에 쌓입니다. (다음 자동 갱신부터 시작)</div>`;
+  const rows = TLOG.rows, hz = [20, 60], res = {};
+  for (const h of hz) { res[h] = []; for (const r of rows) for (const [code, , px] of r.top) { const st = G.byCode[code]; if (!st) continue; const i0 = st.d.indexOf(r.d); if (i0 < 0 || i0 + h >= st.c.length) continue; res[h].push(st.c[i0 + h] / px - 1); } }
+  const line = (h) => { const a = res[h]; if (!a.length) return `${h}거래일 후: 아직 기록 없음`; const m = a.reduce((x, y) => x + y, 0) / a.length, so = a.slice().sort((x, y) => x - y); return `${h}거래일 후 ${a.length}건: 평균 <b class="${cls(m)}">${fpct(m * 100, 1)}</b> · 중앙 ${fpct(so[Math.floor(a.length / 2)] * 100, 1)} · 2배↑ ${a.filter((x) => x >= 1).length}건 · −30%↓ ${a.filter((x) => x <= -0.3).length}건`; };
+  return `<div class="card" style="margin-bottom:8px"><div class="k ink2" style="font-size:12.5px"><b>📒 실전 기록</b> (${rows[0].d} 시작 · ${rows.length}일 누적, 그날 TOP10 종가 기준)</div><div class="sub num" style="margin-top:4px">${line(20)}</div><div class="sub num">${line(60)}</div><div class="hint" style="margin-top:4px">과거 자료에 맞춘 분석이 아니라 기록한 뒤 실제로 어떻게 됐는지를 보는 검증입니다.</div></div>`;
+}
 function tenHome() {
   if (G.isSample) return '';
   const L = tenList(), held = heldQty();
-  let h = `<div class="sec-h"><h2>텐배거 징후 TOP3</h2><span>고위험 · 참고용</span></div><div class="card list">`;
+  const nTop = UI.tenN === 10 ? 10 : 3;
+  let h = `<div class="sec-h"><h2>텐배거 징후 TOP${nTop}</h2><button class="btn sm soft" data-act="ten-more">${nTop === 3 ? 'TOP10 보기' : '접기'}</button></div><div class="hint" style="margin:-4px 4px 6px">고위험 · 참고용</div><div class="card list">`;
   if (!L.length) return h + '<div class="empty" style="padding:8px">지금 조건(고점 대비 −40% 이하, 거래대금 1.5배↑, 20일 +10% 미만)에 맞는 종목이 없습니다.</div></div>';
-  h += L.slice(0, 3).map((o, k) => {
+  h += L.slice(0, nTop).map((o, k) => {
     const f = o.fd, risk = [];
     if (f && f.ni < 0) risk.push('적자'); if (f && f.dr >= 120) risk.push('부채 ' + f.dr.toFixed(0) + '%'); if (f && f.og != null && f.og < -30) risk.push('영업익 악화'); if (!f) risk.push('재무 자료 없음'); if (o.r20 < -0.25) risk.push('20일 급락');
+    if (o.tf && o.tf.dil) for (const x of o.tf.dil.slice(0, 2)) risk.push(x[0].replace(/\(.*$/, '').slice(0, 14) + ' ' + x[1].slice(5));
     return `<button class="item" data-act="stock" data-code="${o.st.code}" data-date="${G.asOf}">
       <div class="rk ${k < 3 ? 'first' : ''}"><b>${k + 1}</b></div>
       <div class="main"><div class="nm">${esc(o.st.name)}${held[o.st.code] && held[o.st.code].qty > 0 ? '<span class="chip tag c-own">보유</span>' : ''}</div>
@@ -2204,10 +2216,11 @@ function tenHome() {
         <div class="tags"><span class="chip tag">고점 대비 ${fpct(o.dd * 100, 0)}</span><span class="chip tag">거래대금 ${o.surge.toFixed(1)}배</span><span class="chip tag">20일 ${fpct(o.r20 * 100, 0)}</span></div>
         <div class="sub num" style="margin-top:3px">20일 수급 외인 ${fpct(o.fr * 100, 1)} · 기관 ${fpct(o.ir * 100, 1)}</div>
         <div class="sub num">${f ? `매출 ${f.rg != null ? fpct(f.rg, 0) : '-'} · 영업이익 ${f.og != null ? fpct(f.og, 0) : '-'} · 순이익 ${fn(f.ni)}억 · 부채 ${f.dr != null ? f.dr.toFixed(0) + '%' : '-'}` : '재무 자료 없음'}</div>
-        ${risk.length ? `<div class="tags" style="margin-top:3px">${risk.map((x) => `<span class="chip tag" style="color:var(--up)">⚠ ${esc(x)}</span>`).join('')}</div>` : ''}</div>
+        ${risk.length || o.chk ? `<div class="tags" style="margin-top:3px">${risk.map((x) => `<span class="chip tag" style="color:var(--up)">⚠ ${esc(x)}</span>`).join('')}${o.chk && !(o.tf && ((o.tf.dil && o.tf.dil.length) || (o.tf.sev && o.tf.sev.length))) ? '<span class="chip tag">공시 점검: 증자·CB 없음(180일)</span>' : ''}</div>` : ''}</div>
       <div class="px num"><b>${fn(o.px)}</b><small class="${cls(o.ret1)}">${arrow(o.ret1)} ${fpct(o.ret1 * 100, 2)}</small></div></button>`;
   }).join('');
-  h += `</div><div class="hint" style="margin:-4px 4px 8px"><b>찾는 조건</b> 고점 대비 −40% 이하 · 거래대금(20일/60일) 1.5배↑ · 20일 상승 +10% 미만 · 20일 평균 거래대금 5억↑ · 부채비율 200% 미만. 2026년 1년 자료에서 같은 조건이 나온 뒤 60일 안에 <b>2배가 된 비율은 약 6~7%</b>(전체 평균 1.7%)이었고, <b>−30% 이하가 된 비율도 약 16~18%</b>였습니다. 10배로 간 종목은 대부분 적자·소형 테마주였고, 흑자·영업이익 증가·외인기관 순매수는 오히려 낮았습니다. 기간이 짧고 한 번의 장세라 확정이 아니며, 점수·신호에는 반영하지 않은 참고 정보입니다.</div>`;
+  h += `</div><div class="hint" style="margin:-4px 4px 8px"><b>찾는 조건</b> 고점 대비 −40% 이하 · 거래대금(20일/60일) 1.5배↑ · 20일 상승 +10% 미만 · 20일 평균 거래대금 5억↑ · 부채비율 200% 미만 · 관리종목·상장폐지·회생 등 심각 공시 없음. 2026년 1년 자료에서 같은 조건이 나온 뒤 60일 안에 <b>2배가 된 비율은 약 6~7%</b>(전체 평균 1.7%)이었고, <b>−30% 이하가 된 비율도 약 16~18%</b>였습니다. 10배로 간 종목은 대부분 적자·소형 테마주였고, 흑자·영업이익 증가·외인기관 순매수는 오히려 낮았습니다. <b>손절·비중:</b> −15~25% 손절은 손실 꼬리는 줄였지만 평균 수익도 0% 근처로 만들었고(손절이 57~76% 발동), 이미 자금이 몰린 업종의 종목이 더 나은 것도 아니었습니다. 몇 종목이 크게 오르는 구조라 자산의 1~2% 이내로 나눠 접근하는 것이 안전합니다. 기간이 짧고 한 번의 장세라 확정이 아니며, 점수·신호에는 반영하지 않은 참고 정보입니다.</div>`;
+  h += tenLogCard();
   return h;
 }
 /* ---------- 업종 흐름: 거래대금 비중·수익률·수급·확산도로 자금이 어디로 움직이는지 ---------- */
@@ -2411,6 +2424,7 @@ Object.assign(EXT_ACT, {
   'sec-sort': (el, d) => { UI.secSort = d.k; rerender(); },
   'sec-pick': (el, d) => { UI.secSel = UI.secSel === d.s ? null : d.s; rerender(); },
   'goto-sec': () => { UI.tab = 'mk'; UI.sub.mk = 'sec'; render(); window.scrollTo(0, 0); },
+  'ten-more': () => { UI.tenN = UI.tenN === 10 ? 3 : 10; rerender(); },
   'div-more': () => { UI.divN = UI.divN === 10 ? 3 : 10; rerender(); },
   'wl-add': () => { // 먼저 조회(상세 화면) → 그 안에서 관심종목에 추가
     let code = UI.pick.wl; const q = vOf('wl-q');
