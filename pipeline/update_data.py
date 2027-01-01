@@ -1422,6 +1422,7 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None, post=None):
 #   20일 수익 +10% 미만, 20일 평균 거래대금 5억 이상, 부채비율 200% 미만. 점수식도 같습니다.
 # ----------------------------------------------------------------------------
 TEN_SEVERE = ("관리종목", "상장폐지", "상장적격성", "회생절차", "파산", "횡령", "배임", "주권매매거래정지", "의견거절", "부적정", "감사의견")
+TEN_ROUTINE = ("대량보유", "소유상황보고서", "의결권", "주주총회", "기업설명회", "투자설명서", "증권발행실적", "일괄신고", "특수관계인")
 TEN_DILUTE = ("유상증자", "전환사채권발행", "신주인수권부사채", "교환사채", "제3자배정", "감자결정", "무상감자", "감자")
 
 
@@ -1474,6 +1475,42 @@ def ten_candidates(market_csv, fund_path=None, top=40):
     return out[:top], last_day
 
 
+def fetch_ten_news(out_dir, names, asof, http=None, per=3, pause=0.4, hub=None):
+    """TOP10 후보의 최근 뉴스(제목·요약)를 data/ten_news.json에 저장. NAVER API HUB 우선, 없으면 Google News."""
+    import urllib.parse
+    http = http or http_get
+    if hub is None:
+        cid, sec = os.environ.get("NAVER_HUB_ID"), os.environ.get("NAVER_HUB_SECRET")
+        hub = (cid, sec) if cid and sec else None
+    res = {}
+    for code, name in names:
+        try:
+            if hub:
+                try:
+                    r = naver_hub_news(name, hub[0], hub[1], http, per)
+                    if r["items"]:
+                        res[code] = {"name": name, **r}
+                        time.sleep(pause)
+                        continue
+                except Exception as e:  # noqa: BLE001
+                    log(f"  [NAVER 실패→Google] {name}: {type(e).__name__}")
+            q = urllib.parse.quote(f'"{name}" when:14d')
+            items = parse_news_rss(http(f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"), per)
+            res[code] = {"name": name, "items": items, "n7": sum(1 for x in items if x.get("d") and (dt.datetime.now(KST).date() - dt.date.fromisoformat(x["d"])).days <= 7)}
+        except Exception as e:  # noqa: BLE001
+            log(f"  [뉴스 실패] {name}: {str(e)[:80]}")
+        time.sleep(pause)
+    if res:
+        tmp = os.path.join(out_dir, "ten_news.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"asof": asof, "stocks": res}, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, os.path.join(out_dir, "ten_news.json"))
+        log(f"ten_news.json 저장: {len(res)}종목")
+
+
+http_news = None  # 테스트에서 교체 가능
+
+
 def fetch_ten(out_dir, key, days=180, top=40, get_bytes=None, get_text=None, pause=0.2):
     """후보에 대해 OpenDART 공시를 점검해 data/ten_flags.json을 만들고, 오늘의 TOP10을 data/ten_log.json에 한 번만 기록."""
     import urllib.parse
@@ -1496,17 +1533,20 @@ def fetch_ten(out_dir, key, days=180, top=40, get_bytes=None, get_text=None, pau
             if st not in ("000", "013"):
                 raise RuntimeError(f"DART 오류 {st}: {data.get('message', '')}")
             checked.append(code)
-            sev, dil = [], []
+            sev, dil, ev = [], [], []
             for it in data.get("list", []) if st == "000" else []:
                 nm = (it.get("report_nm") or "").strip()
                 d = it.get("rcept_dt") or ""
                 dd = f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d
+                k, lab = dart_kind(nm)
+                if len(ev) < 5 and k != "rep" and not any(w in nm for w in TEN_ROUTINE):
+                    ev.append([nm[:50], dd, it.get("rcept_no") or "", k, lab])
                 if any(w in nm for w in TEN_SEVERE):
                     sev.append([nm[:40], dd])
                 elif any(w in nm for w in TEN_DILUTE):
                     dil.append([nm[:40], dd])
-            if sev or dil:
-                flags[code] = {"sev": sev[:3], "dil": dil[:3]}
+            if sev or dil or ev:
+                flags[code] = {"sev": sev[:3], "dil": dil[:3], "ev": ev}
             time.sleep(pause)
     asof = f"{last_day[:4]}-{last_day[4:6]}-{last_day[6:]}"
     tmp = os.path.join(out_dir, "ten_flags.json.tmp")
@@ -1514,7 +1554,8 @@ def fetch_ten(out_dir, key, days=180, top=40, get_bytes=None, get_text=None, pau
         json.dump({"asof": asof, "days": days, "chk": checked, "stocks": flags}, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp, os.path.join(out_dir, "ten_flags.json"))
     # 오늘의 TOP10 기록(중복 기록 방지, 심각 공시가 있는 종목은 제외)
-    top10 = [[c, n, p] for c, n, p, *_ in cand if not flags.get(c, {}).get("sev")][:10]
+    # 선정 당시의 근거 수치도 함께 남긴다: [코드, 이름, 종가, 고점대비, 거래대금배수, 20일수익, 점수]
+    top10 = [[c, n, p, round(dd, 3), round(su, 2), round(r, 3), round(sc, 1)] for c, n, p, sc, dd, su, r in cand if not flags.get(c, {}).get("sev")][:10]
     lp = os.path.join(out_dir, "ten_log.json")
     logd = {"v": 1, "rows": []}
     if os.path.exists(lp):
@@ -1530,7 +1571,11 @@ def fetch_ten(out_dir, key, days=180, top=40, get_bytes=None, get_text=None, pau
             json.dump(logd, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, lp)
         log(f"ten_log.json 기록: {asof} TOP{len(top10)} (누적 {len(logd['rows'])}일)")
-    log(f"ten_flags.json 저장: 점검 {len(checked)}종목, 경고 {len(flags)}종목")
+    log(f"ten_flags.json 저장: 점검 {len(checked)}종목, 공시 기록 {len(flags)}종목")
+    try:
+        fetch_ten_news(out_dir, [(c, n) for c, n, *_ in cand if not flags.get(c, {}).get("sev")][:10], asof, http=http_news)
+    except Exception as e:  # noqa: BLE001
+        log(f"  [텐배거 뉴스 실패] {str(e)[:120]}")
 
 
 def fetch_events(out_path, key, days=30, max_pages=15, pause=0.2, get_text=None):
