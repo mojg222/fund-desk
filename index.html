@@ -216,6 +216,9 @@ button.tile.therm{width:100%;font:inherit;color:inherit;display:block}
 .tile.therm .tv .v{font-size:19px;line-height:1.15;white-space:nowrap}
 .tile.therm .tl{font-size:12px;font-weight:700}
 .tile.therm .s{font-size:11.5px;line-height:1.45;white-space:nowrap}
+
+.tiles.t2{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:start}
+.tiles.t2 .tile.therm .v{font-size:20px}
 </style>
 </head>
 <body>
@@ -1474,6 +1477,43 @@ var _FD = FD;
       <div class="trow">${thermo(d.pos, d.lab[2])}<div class="tv"><div class="v num">${jo(d.last[1])}</div><span class="tl" style="color:${d.lab[1]}">${d.lab[0]}</span></div></div>
       <div class="s num">20일 <b class="${cls(d.chg)}">${fpct(d.chg * 100, 1)}</b></div><div class="s num">${fsign((d.last[1] - d.base[1]) / 1e4, 1)}조</div><div class="s num">${d.last[0].slice(5)} · 상위 ${Math.max(1, Math.round(100 - d.pos))}%</div>${d.cr != null ? `<div class="s num mute">신용 ${jo(d.last[2])}</div>` : ''}</div>`;
   }
+  /* 투자자별 수급 온도계: 시장 전체(KOSPI+KOSDAQ 종목 합산) 20일 순매수/거래대금이 최근 1년 중 어디쯤인지 */
+  function mktFlow() {
+    const st0 = G.stocks; if (G.mf && G.mf.n === st0.length && G.mf.asof === G.asOf) return G.mf;
+    let cal = null; for (const s of st0) if (s.market !== 'ETF' && (!cal || s.d.length > cal.length)) cal = s.d;
+    if (!cal) return null;
+    const N = cal.length, idx = {}, F = new Float64Array(N), I = new Float64Array(N), T = new Float64Array(N); cal.forEach((d, j) => (idx[d] = j));
+    const br = { f: [0, 0], i: [0, 0] };
+    for (const s of st0) {
+      if (s.market === 'ETF' || s.noFlow) continue;
+      const n = s.d.length; let sf = 0, si = 0;
+      for (let k = 0; k < n; k++) { const j = idx[s.d[k]]; if (j == null) continue; const f = s.f[k] || 0, i2 = s.i[k] || 0; F[j] += f; I[j] += i2; T[j] += (s.c[k] * s.v[k]) / 1e8; if (k >= n - 20) { sf += f; si += i2; } }
+      if (sf) { br.f[1]++; if (sf > 0) br.f[0]++; } if (si) { br.i[1]++; if (si > 0) br.i[0]++; }
+    }
+    const mk = (A) => {
+      const pa = new Float64Array(N + 1), pt = new Float64Array(N + 1); for (let j = 0; j < N; j++) { pa[j + 1] = pa[j] + A[j]; pt[j + 1] = pt[j] + T[j]; }
+      const r = []; for (let j = 19; j < N; j++) r.push({ sum: pa[j + 1] - pa[j - 19], ratio: ((pa[j + 1] - pa[j - 19]) / ((pt[j + 1] - pt[j - 19]) || 1)) * 100 });
+      return r;
+    };
+    return (G.mf = { n: st0.length, asof: G.asOf, date: cal[N - 1], f: mk(F), i: mk(I), br });
+  }
+  function flowInfo(key) {
+    const m = mktFlow(); if (!m || m[key].length < 30) return null;
+    const r = m[key], last = r[r.length - 1], prev = r[r.length - 6], win = r.slice(-250).map((x) => x.ratio);
+    const pos = (win.filter((x) => x <= last.ratio).length / win.length) * 100, d = last.ratio - prev.ratio;
+    const lab = pos < 20 ? ['올해 최저권', '#2b6cd9'] : pos < 40 ? ['약한 편', '#2f9bb5'] : pos < 60 ? ['평균 수준', '#3a9a6b'] : pos < 80 ? ['강한 편', '#e08a1e'] : ['올해 최고권', '#e5484d'];
+    const b = m.br[key];
+    return { last, d, pos, lab, breadth: b[1] ? (b[0] / b[1]) * 100 : null, date: m.date, n: win.length };
+  }
+  function flowTile(key, name) {
+    const f = flowInfo(key); if (!f) return `<div class="tile therm"><div class="k">${name}</div><div class="s">자료 부족</div></div>`;
+    const jo = (v) => fsign(v / 1e4, 1) + '조', tr = f.d > 0.3 ? ['개선', 'var(--up)'] : f.d < -0.3 ? ['악화', 'var(--dn)'] : ['비슷', 'var(--ink2)'];
+    return `<div class="tile therm" role="img" aria-label="${name} 20일 ${jo(f.last.sum)}, ${f.lab[0]}, 5일 전보다 ${tr[0]}"><div class="k">${name}</div>
+      <div class="trow">${thermo(f.pos, f.lab[1])}<div class="tv"><div class="v num ${cls(f.last.sum)}">${jo(f.last.sum)}</div><span class="tl" style="color:${f.lab[1]}">${f.lab[0]}</span></div></div>
+      <div class="s num">20일 누적 · 거래대금의 ${fpct(f.last.ratio, 1)}</div>
+      <div class="s num">5일 전보다 <b style="color:${tr[1]}">${tr[0]}</b> (${fsign(f.d, 1)}%p)</div>
+      ${f.breadth != null ? `<div class="s num">순매수 종목 ${f.breadth.toFixed(0)}%</div>` : ''}<div class="s num mute">${f.date.slice(5)} · 1년 중 ${Math.round(f.pos)}분위</div></div>`;
+  }
   function viewHome() {
     const an = FD_.analyzePortfolio(S.trades, G.byCode, G.asOf, S.W, S.cfg, S.cash);
     const sg = allSugg(an).sg;
@@ -1495,7 +1535,9 @@ var _FD = FD;
         <div class="s num ${cls(ms.flow5)}">5일 수급 ${fsign(ms.flow5)}억</div></button>`;
     }
     h += depTile() + '</div>';
+    h += `<div class="tiles t2" style="margin-top:8px">${flowTile('f', '외국인 수급')}${flowTile('i', '기관 수급')}</div>`;
     h += homeMacro();
+    h += secHome();
     for (const mk of ['KOSPI', 'KOSDAQ']) {
       h += `<div class="sec-h"><h2>${mk} 매력도 TOP3</h2><button class="btn sm soft" data-act="goto-rank" data-mk="${mk}">TOP10 보기</button></div><div class="card list">`;
       const held = heldQty();
@@ -1503,6 +1545,7 @@ var _FD = FD;
       h += '</div>';
     }
     h += divHome();
+    h += tenHome();
     h += homeExtra();
     h += `<div class="sec-h"><h2>오늘의 액션</h2><span>${an.rows.length ? '보유종목 기준' : '신규 후보'}</span></div><div class="card">`;
     if (an.rows.length) h += sg.length ? suggHTML(sg, 5) : '<div class="empty">지금 조정이 필요한 항목이 없습니다.</div>';
@@ -1885,7 +1928,7 @@ var _FD = FD;
     const views = {
       home: viewHome,
       pf: () => subSeg('pf', [['hold', '보유종목'], ['wl', '관심종목'], ['rc', '추천 포트'], ['pt', '가상투자'], ['jr', '매매일지']]) + (UI.sub.pf === 'jr' ? viewJournal() : UI.sub.pf === 'pt' ? viewPaper() : UI.sub.pf === 'wl' ? viewWatch() : UI.sub.pf === 'rc' ? viewReco() : viewPortfolio()),
-      mk: () => subSeg('mk', [['rank', '매력도 TOP10'], ['macro', '금리·환율·물가']]) + (UI.sub.mk === 'macro' ? viewMacro() : viewRank()),
+      mk: () => subSeg('mk', [['rank', '매력도 TOP10'], ['sec', '업종 흐름'], ['macro', '금리·환율·물가']]) + (UI.sub.mk === 'macro' ? viewMacro() : UI.sub.mk === 'sec' ? viewSector() : viewRank()),
       idea: () => subSeg('idea', [['ideas', '아이디어'], ['cal', '일정']]) + (UI.sub.idea === 'cal' ? viewCal() : viewIdeas()),
       set: viewSettings,
     };
@@ -2125,6 +2168,125 @@ function valCard(code, sc) {
 
 /* ---------- 재무 확장·배당 (OpenDART 자동, fundamental.json) ---------- */
 function divTrend(d) { return d[0] > d[1] ? ['증가', 'up'] : d[0] < d[1] ? ['감소', 'dn'] : ['유지', 'mute']; }
+/* 텐배거 징후 스크린: 2026년 1년 자료에서 10배 종목들이 보인 '깊은 조정 + 거래대금 급증'을 찾음(참고용·고위험) */
+function tenList() {
+  if (G.ten && G.ten.asof === G.asOf && G.ten.n === G.stocks.length) return G.ten.list;
+  const out = [];
+  for (const st of G.stocks) {
+    if (st.market === 'ETF' || st.noFlow) continue;
+    const c = st.c, v = st.v, n = c.length; if (n < 80 || st.d[n - 1] !== G.asOf) continue;
+    const i = n - 1; let t20 = 0, t60 = 0, f = 0, ii = 0;
+    for (let k = i - 59; k <= i; k++) { const t = c[k] * v[k]; t60 += t; if (k >= i - 19) { t20 += t; f += st.f[k] || 0; ii += st.i[k] || 0; } }
+    if (t20 / 20 < 5e8 || t60 <= 0) continue;
+    let hi = 0; for (let k = Math.max(0, i - 249); k <= i; k++) if (c[k] > hi) hi = c[k];
+    const dd = c[i] / hi - 1, surge = t20 / 20 / (t60 / 60), r20 = c[i] / c[i - 20] - 1, fd = st.fund;
+    if (!(dd < -0.4 && surge >= 1.5 && r20 < 0.1)) continue;
+    if (fd && fd.dr != null && fd.dr >= 200) continue; // 부채비율 200% 이상은 제외(생존 안전장치)
+    const sc = Math.min(-dd, 0.8) / 0.8 * 50 + Math.min(surge, 3.5) / 3.5 * 40 + (r20 >= -0.25 && r20 <= 0.05 ? 10 : 0);
+    out.push({ st, dd, surge, r20, sc, tv: t20 / 20 / 1e8, fr: (f * 1e8) / t20, ir: (ii * 1e8) / t20, fd, px: c[i], ret1: c[i] / c[i - 1] - 1 });
+  }
+  out.sort((a, b) => b.sc - a.sc);
+  G.ten = { asof: G.asOf, n: G.stocks.length, list: out };
+  return out;
+}
+function tenHome() {
+  if (G.isSample) return '';
+  const L = tenList(), held = heldQty();
+  let h = `<div class="sec-h"><h2>텐배거 징후 TOP3</h2><span>고위험 · 참고용</span></div><div class="card list">`;
+  if (!L.length) return h + '<div class="empty" style="padding:8px">지금 조건(고점 대비 −40% 이하, 거래대금 1.5배↑, 20일 +10% 미만)에 맞는 종목이 없습니다.</div></div>';
+  h += L.slice(0, 3).map((o, k) => {
+    const f = o.fd, risk = [];
+    if (f && f.ni < 0) risk.push('적자'); if (f && f.dr >= 120) risk.push('부채 ' + f.dr.toFixed(0) + '%'); if (f && f.og != null && f.og < -30) risk.push('영업익 악화'); if (!f) risk.push('재무 자료 없음'); if (o.r20 < -0.25) risk.push('20일 급락');
+    return `<button class="item" data-act="stock" data-code="${o.st.code}" data-date="${G.asOf}">
+      <div class="rk ${k < 3 ? 'first' : ''}"><b>${k + 1}</b></div>
+      <div class="main"><div class="nm">${esc(o.st.name)}${held[o.st.code] && held[o.st.code].qty > 0 ? '<span class="chip tag c-own">보유</span>' : ''}</div>
+        <div class="sub">${o.st.code} · ${esc(o.st.market)} · ${esc(o.st.sector)}</div>
+        <div class="tags"><span class="chip tag">고점 대비 ${fpct(o.dd * 100, 0)}</span><span class="chip tag">거래대금 ${o.surge.toFixed(1)}배</span><span class="chip tag">20일 ${fpct(o.r20 * 100, 0)}</span></div>
+        <div class="sub num" style="margin-top:3px">20일 수급 외인 ${fpct(o.fr * 100, 1)} · 기관 ${fpct(o.ir * 100, 1)}</div>
+        <div class="sub num">${f ? `매출 ${f.rg != null ? fpct(f.rg, 0) : '-'} · 영업이익 ${f.og != null ? fpct(f.og, 0) : '-'} · 순이익 ${fn(f.ni)}억 · 부채 ${f.dr != null ? f.dr.toFixed(0) + '%' : '-'}` : '재무 자료 없음'}</div>
+        ${risk.length ? `<div class="tags" style="margin-top:3px">${risk.map((x) => `<span class="chip tag" style="color:var(--up)">⚠ ${esc(x)}</span>`).join('')}</div>` : ''}</div>
+      <div class="px num"><b>${fn(o.px)}</b><small class="${cls(o.ret1)}">${arrow(o.ret1)} ${fpct(o.ret1 * 100, 2)}</small></div></button>`;
+  }).join('');
+  h += `</div><div class="hint" style="margin:-4px 4px 8px"><b>찾는 조건</b> 고점 대비 −40% 이하 · 거래대금(20일/60일) 1.5배↑ · 20일 상승 +10% 미만 · 20일 평균 거래대금 5억↑ · 부채비율 200% 미만. 2026년 1년 자료에서 같은 조건이 나온 뒤 60일 안에 <b>2배가 된 비율은 약 6~7%</b>(전체 평균 1.7%)이었고, <b>−30% 이하가 된 비율도 약 16~18%</b>였습니다. 10배로 간 종목은 대부분 적자·소형 테마주였고, 흑자·영업이익 증가·외인기관 순매수는 오히려 낮았습니다. 기간이 짧고 한 번의 장세라 확정이 아니며, 점수·신호에는 반영하지 않은 참고 정보입니다.</div>`;
+  return h;
+}
+/* ---------- 업종 흐름: 거래대금 비중·수익률·수급·확산도로 자금이 어디로 움직이는지 ---------- */
+function secStats() {
+  if (G.sec && G.sec.asof === G.asOf && G.sec.n === G.stocks.length) return G.sec;
+  const L = G.stocks.filter((s) => s.market !== 'ETF' && s.sector && s.c.length >= 130 && s.d[s.c.length - 1] === G.asOf);
+  let cal = null; for (const s of L) if (!cal || s.d.length > cal.length) cal = s.d;
+  const mons = [...new Set((cal || []).map((d) => d.slice(0, 7)))].slice(-13);
+  const mIdx = {}; mons.forEach((m, i) => (mIdx[m] = i));
+  const mt = new Array(mons.length).fill(0), by = {}; let tot20 = 0, tot80 = 0;
+  const rows = [];
+  for (const st of L) {
+    const c = st.c, v = st.v, n = c.length, i = n - 1;
+    let t20 = 0, t60 = 0, tp = 0, f = 0, ii = 0, m20 = 0, hi = 0;
+    for (let k = i - 79; k <= i; k++) { const t = c[k] * v[k]; if (k > i - 20) { t20 += t; f += st.f[k] || 0; ii += st.i[k] || 0; m20 += c[k]; } else tp += t; if (k > i - 60) t60 += t; }
+    for (let k = Math.max(0, i - 249); k <= i; k++) if (c[k] > hi) hi = c[k];
+    tot20 += t20; tot80 += tp;
+    const sec = (by[st.sector] = by[st.sector] || { sec: st.sector, list: [], t20: 0, tp: 0, f: 0, i: 0, ms: new Array(mons.length).fill(0) });
+    for (let k = 0; k < n; k++) { const mi = mIdx[st.d[k].slice(0, 7)]; if (mi == null) continue; const t = c[k] * v[k]; sec.ms[mi] += t; mt[mi] += t; }
+    const o = { st, r20: c[i] / c[i - 20] - 1, r60: c[i] / c[i - 60] - 1, r120: c[i] / c[i - 120] - 1, tv: t20 / 20 / 1e8, surge: t60 > 0 ? t20 / 20 / (t60 / 60) : 0, above: c[i] > m20 / 20, near: c[i] >= hi * 0.95, px: c[i], ret1: c[i] / c[i - 1] - 1 };
+    sec.list.push(o); sec.t20 += t20; sec.tp += tp; sec.f += f; sec.i += ii;
+  }
+  const med = (a) => { const b = a.slice().sort((x, y) => x - y); return b[Math.floor(b.length / 2)]; };
+  for (const sec of Object.values(by)) {
+    if (sec.list.length < 5) continue;
+    const Ls = sec.list, share = (sec.t20 / tot20) * 100, prev = (sec.tp / tot80) * 100;
+    const o = { sec: sec.sec, n: Ls.length, list: Ls, r20: med(Ls.map((x) => x.r20)), r60: med(Ls.map((x) => x.r60)), r120: med(Ls.map((x) => x.r120)), share, dsh: share - prev,
+      fr: (sec.f * 1e8) / (sec.t20 || 1) * 100, ir: (sec.i * 1e8) / (sec.t20 || 1) * 100, ab: (Ls.filter((x) => x.above).length / Ls.length) * 100, near: Ls.filter((x) => x.near).length,
+      up: (Ls.filter((x) => x.r20 > 0).length / Ls.length) * 100, ser: sec.ms.map((x, k) => (mt[k] ? (x / mt[k]) * 100 : 0)) };
+    o.tag = o.ab >= 80 && o.r20 >= 0.15 ? ['확산 과열 주의', 'var(--up)'] : o.dsh >= 0.5 ? ['자금 유입', 'var(--up)'] : o.dsh <= -0.5 ? ['자금 이탈', 'var(--dn)'] : null;
+    rows.push(o);
+  }
+  return (G.sec = { asof: G.asOf, n: G.stocks.length, rows, mons });
+}
+function spark(a, w, h) {
+  const mx = Math.max.apply(null, a), mn = Math.min.apply(null, a), r = mx - mn || 1;
+  const pts = a.map((v, i) => `${((i / (a.length - 1)) * (w - 4) + 2).toFixed(1)},${(h - 2 - ((v - mn) / r) * (h - 4)).toFixed(1)}`).join(' ');
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="var(--brand,#0a7d6e)" stroke-width="1.5"/><circle cx="${pts.split(' ').pop().split(',')[0]}" cy="${pts.split(' ').pop().split(',')[1]}" r="2.2" fill="var(--brand,#0a7d6e)"/></svg>`;
+}
+function secStockRow(o) {
+  return `<button class="item" data-act="stock" data-code="${o.st.code}" data-date="${G.asOf}"><div class="main"><div class="nm">${esc(o.st.name)}</div><div class="sub">${o.st.code} · ${esc(o.st.market)}</div>
+    <div class="tags"><span class="chip tag">60일 ${fpct(o.r60 * 100, 0)}</span><span class="chip tag">20일 ${fpct(o.r20 * 100, 0)}</span><span class="chip tag">거래대금 ${o.surge.toFixed(1)}배</span><span class="chip tag">${o.above ? '20일선 위' : '20일선 아래'}</span></div></div>
+    <div class="px num"><b>${fn(o.px)}</b><small class="${cls(o.ret1)}">${arrow(o.ret1)} ${fpct(o.ret1 * 100, 2)}</small></div></button>`;
+}
+function viewSector() {
+  const S2 = secStats(), sk = UI.secSort || 'flow';
+  if (G.isSample || !S2.rows.length) return '<div class="card empty"><b>업종 자료가 없습니다</b>실제 시장 데이터를 불러오면 표시됩니다.</div>';
+  const rows = S2.rows.slice().sort((a, b) => (sk === 'r60' ? b.r60 - a.r60 : sk === 'r20' ? b.r20 - a.r20 : b.dsh - a.dsh));
+  const inF = S2.rows.slice().sort((a, b) => b.dsh - a.dsh).slice(0, 3), outF = S2.rows.slice().sort((a, b) => a.dsh - b.dsh).slice(0, 3);
+  let h = `<div class="card"><h2>이번 달 자금 이동<small>최근 20일 vs 직전 60일</small></h2>
+    <div class="row" style="align-items:flex-start;gap:14px"><div style="flex:1"><div class="k ink2" style="font-size:12px">자금이 늘어난 업종</div>${inF.map((o) => `<div class="num" style="font-size:14px;margin-top:4px"><b>${esc(o.sec)}</b> <span class="up">+${o.dsh.toFixed(1)}%p</span></div>`).join('')}</div>
+    <div style="flex:1"><div class="k ink2" style="font-size:12px">자금이 줄어든 업종</div>${outF.map((o) => `<div class="num" style="font-size:14px;margin-top:4px"><b>${esc(o.sec)}</b> <span class="dn">${o.dsh.toFixed(1)}%p</span></div>`).join('')}</div></div>
+    <p class="hint" style="margin-top:8px">숫자는 전체 거래대금에서 그 업종이 차지하는 비중이 얼마나 늘고 줄었는지입니다.</p></div>`;
+  h += `<div class="seg" style="margin-bottom:10px" role="group" aria-label="정렬">${[['flow', '자금 유입순'], ['r60', '60일 수익순'], ['r20', '20일 수익순']].map(([k, l]) => `<button data-act="sec-sort" data-k="${k}" aria-pressed="${sk === k}">${l}</button>`).join('')}</div><div class="card list">`;
+  for (const o of rows) {
+    const open = UI.secSel === o.sec;
+    h += `<button class="item" data-act="sec-pick" data-s="${esc(o.sec)}" aria-expanded="${open}" style="display:block;width:100%;text-align:left">
+      <div class="row"><div class="nm" style="font-weight:700">${esc(o.sec)} <small class="mute" style="font-weight:400">${o.n}종목</small></div><span class="sp"></span>${o.tag ? `<span class="chip tag" style="color:${o.tag[1]}">${o.tag[0]}</span>` : ''}${spark(o.ser, 64, 20)}</div>
+      <div class="sub num" style="margin-top:4px">수익률(중앙) 20일 <b class="${cls(o.r20)}">${fpct(o.r20 * 100, 0)}</b> · 60일 <b class="${cls(o.r60)}">${fpct(o.r60 * 100, 0)}</b> · 120일 <b class="${cls(o.r120)}">${fpct(o.r120 * 100, 0)}</b></div>
+      <div class="sub num">거래대금 비중 ${o.share.toFixed(1)}% (<b class="${cls(o.dsh)}">${o.dsh >= 0 ? '+' : ''}${o.dsh.toFixed(1)}%p</b>) · 외인 ${fpct(o.fr, 1)} · 기관 ${fpct(o.ir, 1)}</div>
+      <div class="sub num">20일선 위 ${o.ab.toFixed(0)}% · 20일 상승 ${o.up.toFixed(0)}% · 신고가 근접 ${o.near}개</div></button>`;
+    if (open) {
+      const liq = o.list.filter((x) => x.tv >= 5), lead = liq.slice().sort((a, b) => b.r60 - a.r60).slice(0, 4);
+      const lag = liq.filter((x) => x.r60 < o.r60 && x.above && x.surge >= 1.3).sort((a, b) => b.surge - a.surge).slice(0, 4);
+      h += `<div style="padding:4px 2px 10px;background:var(--bg);border-radius:10px;margin:0 0 8px"><div class="k ink2" style="font-size:12px;padding:6px 10px 0">주도주 (60일 수익 상위)</div>${lead.map(secStockRow).join('') || '<div class="empty" style="padding:8px">조건에 맞는 종목이 없습니다.</div>'}
+        <div class="k ink2" style="font-size:12px;padding:8px 10px 0">아직 덜 오른 종목 (60일 수익이 업종 중앙값 아래 · 20일선 위 · 거래대금 1.3배↑)</div>${lag.map(secStockRow).join('') || '<div class="empty" style="padding:8px">조건에 맞는 종목이 없습니다.</div>'}</div>`;
+    }
+  }
+  h += `</div><p class="foot">업종은 거래소 분류 기준이고 수익률은 업종 안 종목의 중앙값입니다(대장주 한 종목이 아니라 업종 전체의 움직임). 그래프는 최근 13개월 월별 거래대금 비중 추이입니다. 20일선 위 80% 이상이면서 20일 +15% 이상이면 "확산 과열 주의"로 표시하는데, 이미 업종 대부분이 오른 뒤라는 뜻일 수 있습니다. 평균 거래대금 5억 원 미만 종목은 주도주·덜 오른 종목 목록에서 제외합니다. 패러다임이 바뀌고 있는지는 뉴스와 공시로 확인이 필요하며, 이 화면은 자금의 이동만 보여주는 참고 정보입니다. 점수·신호에는 반영하지 않았습니다.</p>`;
+  return h;
+}
+function secHome() {
+  if (G.isSample) return '';
+  const S2 = secStats(); if (!S2.rows.length) return '';
+  const inF = S2.rows.slice().sort((a, b) => b.dsh - a.dsh).slice(0, 3), outF = S2.rows.slice().sort((a, b) => a.dsh - b.dsh).slice(0, 2);
+  return `<div class="sec-h"><h2>업종 자금 흐름</h2><button class="btn sm soft" data-act="goto-sec">자세히</button></div><div class="card"><div class="tags" style="gap:6px">
+    ${inF.map((o) => `<span class="chip tag" style="color:var(--up)">▲ ${esc(o.sec)} +${o.dsh.toFixed(1)}%p</span>`).join('')}${outF.map((o) => `<span class="chip tag" style="color:var(--dn)">▼ ${esc(o.sec)} ${o.dsh.toFixed(1)}%p</span>`).join('')}</div>
+    <div class="hint" style="margin-top:6px">전체 거래대금에서 업종이 차지하는 비중 변화(최근 20일 vs 직전 60일)</div></div>`;
+}
 function divHome() {
   const n = UI.divN === 10 ? 10 : 3;
   let h = `<div class="sec-h"><h2>배당 매력도 TOP${n}</h2><button class="btn sm soft" data-act="div-more">${n === 3 ? 'TOP10 보기' : '접기'}</button></div><div class="card list">`;
@@ -2178,6 +2340,9 @@ Object.assign(EXT_ACT, {
     if (k === 'r') C.r = v; else if (k === 'ma') C.ma[v] = !C.ma[v]; else if (k === 'stg') { C.stg = !C.stg; if (C.stg) C.ma = { 5: true, 20: true, 40: true, 60: false, 120: false }; } else if (k === 'fl') C.fl = !C.fl; else if (k === 'bb') C.bb = !C.bb; else if (k === 'cf') C.cf = !C.cf; else if (k === 'obv') C.obv = !C.obv; else if (k === 'fc') C.fc = !C.fc; else if (k === 'h') { C.h = v; C.fc = true; }
     const c = $('#chart-card'); if (c && UI.cd) c.innerHTML = `<h2>주가 차트<small>종가 · 거래량 · 이동평균</small></h2>${chartCard(UI.cd.st, UI.cd.t)}`;
   },
+  'sec-sort': (el, d) => { UI.secSort = d.k; rerender(); },
+  'sec-pick': (el, d) => { UI.secSel = UI.secSel === d.s ? null : d.s; rerender(); },
+  'goto-sec': () => { UI.tab = 'mk'; UI.sub.mk = 'sec'; render(); window.scrollTo(0, 0); },
   'div-more': () => { UI.divN = UI.divN === 10 ? 3 : 10; rerender(); },
   'wl-add': () => { // 먼저 조회(상세 화면) → 그 안에서 관심종목에 추가
     let code = UI.pick.wl; const q = vOf('wl-q');
