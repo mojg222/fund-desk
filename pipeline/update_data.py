@@ -1416,6 +1416,123 @@ def fetch_deposit(out_path, pages=None, pause=0.4, get_bytes=None, post=None):
     log(f"deposit.json 저장: {len(rows)}일, 최근 {rows[-1][0]} 예탁금 {rows[-1][1]:,.0f}억원")
 
 
+# ----------------------------------------------------------------------------
+# 텐배거 징후: 후보 선별 → 위험·희석 공시 점검 → 매일 TOP10 기록
+#   앱(index.html)의 tenList()와 같은 조건을 씁니다: 고점 대비 -40% 이하, 거래대금(20일/60일) 1.5배 이상,
+#   20일 수익 +10% 미만, 20일 평균 거래대금 5억 이상, 부채비율 200% 미만. 점수식도 같습니다.
+# ----------------------------------------------------------------------------
+TEN_SEVERE = ("관리종목", "상장폐지", "상장적격성", "회생절차", "파산", "횡령", "배임", "주권매매거래정지", "의견거절", "부적정", "감사의견")
+TEN_DILUTE = ("유상증자", "전환사채권발행", "신주인수권부사채", "교환사채", "제3자배정", "감자결정", "무상감자", "감자")
+
+
+def ten_candidates(market_csv, fund_path=None, top=40):
+    """market.csv에서 텐배거 징후 후보를 점수순으로 반환: [(code, name, price, score, dd, surge, r20)], 기준일"""
+    rows = {}
+    last_day = ""
+    with open(market_csv, encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            if r.get("시장") == "ETF":
+                continue
+            d = r["일자"]
+            last_day = max(last_day, d)
+            o = rows.setdefault(r["종목코드"], {"n": r["종목명"], "d": [], "c": [], "v": [], "fl": 0})
+            try:
+                o["d"].append(d)
+                o["c"].append(float(r["종가"]))
+                o["v"].append(float(r["거래량"]))
+                if float(r.get("외국인순매수") or 0) or float(r.get("기관순매수") or 0):
+                    o["fl"] = 1
+            except ValueError:
+                o["d"].pop() if len(o["d"]) > len(o["c"]) else None
+    dr = {}
+    if fund_path and os.path.exists(fund_path):
+        try:
+            dr = {k: v.get("dr") for k, v in json.load(open(fund_path, encoding="utf-8")).get("stocks", {}).items()}
+        except Exception:  # noqa: BLE001
+            dr = {}
+    out = []
+    for code, o in rows.items():
+        c, v, d = o["c"], o["v"], o["d"]
+        n = len(c)
+        if n < 80 or d[-1] != last_day or not o["fl"]:
+            continue
+        i = n - 1
+        t = [c[k] * v[k] for k in range(i - 59, i + 1)]
+        t20, t60 = sum(t[-20:]), sum(t)
+        if t20 / 20 < 5e8 or t60 <= 0:
+            continue
+        hi = max(c[max(0, i - 249): i + 1])
+        dd, surge, r20 = c[i] / hi - 1, (t20 / 20) / (t60 / 60), c[i] / c[i - 20] - 1
+        if not (dd < -0.4 and surge >= 1.5 and r20 < 0.1):
+            continue
+        x = dr.get(code)
+        if x is not None and x >= 200:
+            continue
+        sc = min(-dd, 0.8) / 0.8 * 50 + min(surge, 3.5) / 3.5 * 40 + (10 if -0.25 <= r20 <= 0.05 else 0)
+        out.append((code, o["n"], c[i], sc, dd, surge, r20))
+    out.sort(key=lambda x: -x[3])
+    return out[:top], last_day
+
+
+def fetch_ten(out_dir, key, days=180, top=40, get_bytes=None, get_text=None, pause=0.2):
+    """후보에 대해 OpenDART 공시를 점검해 data/ten_flags.json을 만들고, 오늘의 TOP10을 data/ten_log.json에 한 번만 기록."""
+    import urllib.parse
+    get_bytes = get_bytes or http_bytes
+    get_text = get_text or http_get
+    cand, last_day = ten_candidates(os.path.join(out_dir, "market.csv"), os.path.join(out_dir, "fundamental.json"), top)
+    log(f"  텐배거 후보 {len(cand)}종목(기준일 {last_day})")
+    flags, checked = {}, []
+    if key and cand:
+        by_code, _ = dart_corp_map(key, get_bytes)
+        today = dt.datetime.now(KST).date()
+        bgn, end = (today - dt.timedelta(days=days)).strftime("%Y%m%d"), today.strftime("%Y%m%d")
+        for code, name, *_ in cand:
+            cc = by_code.get(code)
+            if not cc:
+                continue
+            q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": cc, "bgn_de": bgn, "end_de": end, "page_count": 100})
+            data = json.loads(get_text(f"{DART_API}/list.json?{q}"))
+            st = data.get("status")
+            if st not in ("000", "013"):
+                raise RuntimeError(f"DART 오류 {st}: {data.get('message', '')}")
+            checked.append(code)
+            sev, dil = [], []
+            for it in data.get("list", []) if st == "000" else []:
+                nm = (it.get("report_nm") or "").strip()
+                d = it.get("rcept_dt") or ""
+                dd = f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d
+                if any(w in nm for w in TEN_SEVERE):
+                    sev.append([nm[:40], dd])
+                elif any(w in nm for w in TEN_DILUTE):
+                    dil.append([nm[:40], dd])
+            if sev or dil:
+                flags[code] = {"sev": sev[:3], "dil": dil[:3]}
+            time.sleep(pause)
+    asof = f"{last_day[:4]}-{last_day[4:6]}-{last_day[6:]}"
+    tmp = os.path.join(out_dir, "ten_flags.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"asof": asof, "days": days, "chk": checked, "stocks": flags}, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, os.path.join(out_dir, "ten_flags.json"))
+    # 오늘의 TOP10 기록(중복 기록 방지, 심각 공시가 있는 종목은 제외)
+    top10 = [[c, n, p] for c, n, p, *_ in cand if not flags.get(c, {}).get("sev")][:10]
+    lp = os.path.join(out_dir, "ten_log.json")
+    logd = {"v": 1, "rows": []}
+    if os.path.exists(lp):
+        try:
+            logd = json.load(open(lp, encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
+    if top10 and not any(r.get("d") == asof for r in logd["rows"]):
+        logd["rows"].append({"d": asof, "f": 1 if key else 0, "top": top10})
+        logd["rows"] = logd["rows"][-500:]
+        tmp = lp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(logd, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, lp)
+        log(f"ten_log.json 기록: {asof} TOP{len(top10)} (누적 {len(logd['rows'])}일)")
+    log(f"ten_flags.json 저장: 점검 {len(checked)}종목, 경고 {len(flags)}종목")
+
+
 def fetch_events(out_path, key, days=30, max_pages=15, pause=0.2, get_text=None):
     import urllib.parse
     get_text = get_text or http_get
@@ -1481,6 +1598,7 @@ def main(argv=None):
     ap.add_argument("--skip-val", action="store_true")
     ap.add_argument("--skip-events", action="store_true")
     ap.add_argument("--skip-deposit", action="store_true")
+    ap.add_argument("--skip-ten", action="store_true")
     a = ap.parse_args(argv)
     ok = 0
     if not a.skip_market:
@@ -1563,6 +1681,13 @@ def main(argv=None):
                 fetch_fundamental(os.path.join(a.out, "fundamental.json"), dkey)
             except Exception as e:  # noqa: BLE001
                 log(f"[재무 확장 실패] {str(e).replace(dkey, '***')}")
+    if not a.skip_ten:
+        log("== 텐배거 징후 점검·기록 ==")
+        try:
+            dk = os.environ.get("DART_KEY")
+            fetch_ten(a.out, dk)
+        except Exception as e:  # noqa: BLE001
+            log(f"[텐배거 점검 실패] {str(e).replace(os.environ.get('DART_KEY') or '~', '***')}")
     return 0 if ok else 1
 
 
